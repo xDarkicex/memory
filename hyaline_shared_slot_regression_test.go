@@ -13,10 +13,15 @@ package memory
 // immediately — under a reader that entered before the retire.
 
 import (
-	"fmt"
 	"testing"
 	"unsafe"
 )
+
+// Both tests below are deliberately encoding-agnostic: they assert on observable
+// outcomes (batches freed, batch refs) and never decode the slot word, so this
+// file compiles and runs unmodified against both v1.2.8 and the packed encoding.
+// Diagnostics print the raw slot word for that reason — interpreting it would
+// require picking an encoding and would be wrong on the other one.
 
 func TestXSharedSlotDropsProtection(t *testing.T) {
 	var h hyalineHeader
@@ -32,8 +37,7 @@ func TestXSharedSlotDropsProtection(t *testing.T) {
 
 	// A leaves. B is still inside its critical section.
 	hyalineLeave(&h, 0, fn)
-	fmt.Printf("  after A's leave, B still inside: slot0=%#x (occupied=%v)\n",
-		h.slots[0].head.Load(), h.slots[0].head.Load()&0x1 == 1)
+	t.Logf("after A's leave, B still inside: slot0=%#x", h.slots[0].head.Load())
 
 	// Now a producer retires and flushes. B entered BEFORE this retire.
 	var batch hyalineBatch
@@ -43,7 +47,7 @@ func TestXSharedSlotDropsProtection(t *testing.T) {
 	}
 	hyalineRetireFlush(&h, &batch, fn)
 
-	fmt.Printf("  batches freed while B is still inside: %d\n", len(freed))
+	t.Logf("batches freed while B is still inside: %d", len(freed))
 	if len(freed) != 0 {
 		t.Fatalf("PROTECTION DROPPED: %d batch(es) freed while a goroutine that "+
 			"entered slot 0 before the retire had not yet left (hyaline.go:24-26)",
@@ -74,16 +78,12 @@ func TestRTAliasedSlotMustNotLeak(t *testing.T) {
 		}
 		hyalineRetireFlush(&h, &batch, fn)
 
-		head := h.slots[0].head.Load()
-		fmt.Printf("  after flush: slot0=%#x (chain=%#x, occupied=%v) freed=%d\n",
-			head, head&^0x1, head&0x1 == 1, len(freed))
+		t.Logf("after flush: slot0=%#x freed=%d", h.slots[0].head.Load(), len(freed))
 
 		if secondEnter {
-			// Goroutine B enters the SAME slot. Unconditional Store(0x1).
+			// Goroutine B enters the SAME slot while a chain is queued there.
 			hyalineEnter(&h, 0)
-			head2 := h.slots[0].head.Load()
-			fmt.Printf("  after 2nd enter: slot0=%#x -> chain %s\n", head2,
-				map[bool]string{true: "PRESERVED", false: "DESTROYED"}[head2&^0x1 != 0])
+			t.Logf("after 2nd enter: slot0=%#x", h.slots[0].head.Load())
 		}
 
 		// Both goroutines leave. Then drain every slot, the last-resort path
@@ -93,13 +93,13 @@ func TestRTAliasedSlotMustNotLeak(t *testing.T) {
 		hyalineDrainAll(&h, fn)
 
 		refs := *(*int64)(unsafe.Add(testNode(base, 0), 24))
-		fmt.Printf("  final: batches_freed=%d refs=%d\n", len(freed), refs)
+		t.Logf("final: batches_freed=%d refs=%d", len(freed), refs)
 		return len(freed)
 	}
 
-	fmt.Println("== control: one goroutine per slot (no second enter) ==")
+	t.Log("== control: one goroutine per slot (no second enter) ==")
 	ctrl := run(false)
-	fmt.Println("== second goroutine enters the same slot while a chain is queued ==")
+	t.Log("== second goroutine enters the same slot while a chain is queued ==")
 	clob := run(true)
 
 	if ctrl != 1 {
@@ -110,6 +110,6 @@ func TestRTAliasedSlotMustNotLeak(t *testing.T) {
 	if clob != 1 {
 		t.Fatalf("LEAK: batch stranded by aliased slot — expected 1 batch freed after "+
 			"both leaves and hyalineDrainAll(), got %d. The second hyalineEnter "+
-			"Store(0x1) overwrote the queued chain (hyaline.go:71).", clob)
+			"overwrote the queued chain (v1.2.8 hyaline.go:71, Store(0x1)).", clob)
 	}
 }
