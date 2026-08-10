@@ -48,6 +48,16 @@ const hyalineCountShift = 48
 // hyalineMaxCount is the largest representable occupancy.
 const hyalineMaxCount = (uint64(1) << 16) - 1
 
+// hyalineMaxEnterSpins bounds how long hyalineEnter will wait for occupancy to
+// fall below hyalineMaxCount before treating the slot as corrupt.
+//
+// The count is exact, so reaching hyalineMaxCount means 65535 callers are inside
+// one slot simultaneously. Real contention drains within a handful of yields;
+// a count that never falls means Enter/Leave are unbalanced and the missing
+// Leaves are never coming. Spinning forever there would burn a P silently, so
+// the wait is bounded and the imbalance is reported instead.
+const hyalineMaxEnterSpins = 1 << 20
+
 func hyalineChain(v uint64) uint64 { return v & hyalineChainMask }
 func hyalineCount(v uint64) uint64 { return v >> hyalineCountShift }
 
@@ -97,17 +107,26 @@ func hyalineHeaderInit(h *hyalineHeader) {
 // This must not clobber a chain queued by a concurrent retire, and must not
 // lose an existing occupant's presence, so it is a CAS loop rather than a
 // store. Uncontended it is one CAS.
+//
+// At hyalineMaxCount it applies backpressure rather than saturating: the count
+// has to stay exact, because a saturated count could not be decremented by the
+// matching Leave and would pin the slot as occupied forever, and a wrapped one
+// would report the slot empty while callers are still inside. The wait is
+// bounded by hyalineMaxEnterSpins; exceeding it means Enter/Leave are
+// unbalanced and panics rather than spinning silently.
 func hyalineEnter(h *hyalineHeader, slotIdx int) {
 	slot := &h.slots[slotIdx]
+	spins := 0
 	for {
 		old := slot.head.Load()
 		count := hyalineCount(old)
 		if count == hyalineMaxCount {
-			// The count must stay exact: saturating here would make the
-			// matching Leave unable to decrement, pinning the slot as
-			// occupied forever and starving reclamation. Applying
-			// backpressure instead is correct, and only reachable with
-			// 65535 callers concurrently inside one slot.
+			spins++
+			if spins > hyalineMaxEnterSpins {
+				panic("memory: Hyaline slot occupancy saturated at 65535 and not " +
+					"draining; HyalineEnter/HyalineLeave are unbalanced (every " +
+					"HyalineEnter must be paired with exactly one HyalineLeave)")
+			}
 			runtime.Gosched()
 			continue
 		}

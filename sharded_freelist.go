@@ -114,6 +114,13 @@ func (sfl *ShardedFreeList) hyalineFreeFn(batchHead unsafe.Pointer) {
 // so that concurrent callers sharing a slot compose, and so that a chain queued
 // by a concurrent retire is preserved. Call before reading a slot that may be
 // concurrently retired. The slotIdx should be the shard index.
+//
+// This is no longer wait-free. With 65535 callers already inside one slot it
+// yields until one leaves, and it panics if occupancy stays saturated for
+// hyalineMaxEnterSpins yields, which only happens when Enter and Leave are
+// unbalanced. Every HyalineEnter must be paired with exactly one HyalineLeave;
+// an Enter that never leaves now pins its slot as occupied for the process
+// lifetime, which stalls reclamation for every batch queued to that slot.
 func (sfl *ShardedFreeList) HyalineEnter(slotIdx int) {
 	hyalineEnter(&sfl.hyHeader, slotIdx&(hyalineK-1))
 }
