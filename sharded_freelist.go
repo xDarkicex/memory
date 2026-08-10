@@ -117,8 +117,11 @@ func (sfl *ShardedFreeList) hyalineFreeFn(batchHead unsafe.Pointer) {
 //
 // This is no longer wait-free. With 65535 callers already inside one slot it
 // yields until one leaves, and it panics if occupancy stays saturated for
-// hyalineMaxEnterSpins yields, which only happens when Enter and Leave are
-// unbalanced. Every HyalineEnter must be paired with exactly one HyalineLeave;
+// hyalineMaxEnterSpins yields. That is a yield count rather than a time bound
+// (measured at roughly 40-110ms, scheduler-dependent), so while an unbalanced
+// Enter/Leave is the overwhelmingly likely cause, sufficiently delayed Leaves
+// on a fully saturated slot can also reach it.
+// Every HyalineEnter must be paired with exactly one HyalineLeave;
 // an Enter that never leaves now pins its slot as occupied for the process
 // lifetime, which stalls reclamation for every batch queued to that slot.
 func (sfl *ShardedFreeList) HyalineEnter(slotIdx int) {

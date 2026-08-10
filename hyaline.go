@@ -112,8 +112,16 @@ func hyalineHeaderInit(h *hyalineHeader) {
 // has to stay exact, because a saturated count could not be decremented by the
 // matching Leave and would pin the slot as occupied forever, and a wrapped one
 // would report the slot empty while callers are still inside. The wait is
-// bounded by hyalineMaxEnterSpins; exceeding it means Enter/Leave are
-// unbalanced and panics rather than spinning silently.
+// bounded by hyalineMaxEnterSpins yields; exceeding it panics rather than
+// spinning silently.
+//
+// The bound is a yield count, NOT a time bound, and the wall-clock interval it
+// buys is scheduler-dependent: measured at roughly 40-110ms across 10- and
+// 18-core arm64 hosts, and it got *shorter* under CPU load. Exhausting it means
+// the slot stayed at 65535 for that interval. That is overwhelmingly an
+// unbalanced Enter/Leave, but it is not proof of one: 65535 genuinely
+// concurrent holders whose first Leave is delayed past the interval will also
+// panic. Sizing this is a judgement call, not a correctness property.
 func hyalineEnter(h *hyalineHeader, slotIdx int) {
 	slot := &h.slots[slotIdx]
 	spins := 0
@@ -123,9 +131,11 @@ func hyalineEnter(h *hyalineHeader, slotIdx int) {
 		if count == hyalineMaxCount {
 			spins++
 			if spins > hyalineMaxEnterSpins {
-				panic("memory: Hyaline slot occupancy saturated at 65535 and not " +
-					"draining; HyalineEnter/HyalineLeave are unbalanced (every " +
-					"HyalineEnter must be paired with exactly one HyalineLeave)")
+				panic("memory: Hyaline slot occupancy stuck at 65535 across " +
+					"hyalineMaxEnterSpins yields; the usual cause is an " +
+					"unbalanced HyalineEnter (every HyalineEnter must be paired " +
+					"with exactly one HyalineLeave), but extreme delayed-Leave " +
+					"contention on one slot can also reach this")
 			}
 			runtime.Gosched()
 			continue
