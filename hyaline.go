@@ -55,16 +55,6 @@ func hyalinePack(count, chain uint64) uint64 {
 	return (count << hyalineCountShift) | (chain & hyalineChainMask)
 }
 
-// hyalinePtrFits reports whether a node address survives the 48-bit packing.
-//
-// This is the SAME invariant the freelist already enforces at construction for
-// its tagged-pointer ABA scheme (ErrLA57, freelist.go), so nodes reaching the
-// Hyaline layer are guaranteed to satisfy it. Retained for TestHyalinePointerPacking.
-func hyalinePtrFits(p unsafe.Pointer) bool {
-	return uint64(uintptr(p))&^hyalineChainMask == 0
-}
-
-
 // hyalineSlot is a single Hyaline vector slot, cache-line padded.
 //
 // State encoding — one word, so occupancy and the queued chain move together:
@@ -78,7 +68,11 @@ func hyalinePtrFits(p unsafe.Pointer) bool {
 // entered before the retire is still inside.
 //
 // User-space pointers are 48-bit on amd64 and arm64, so the top 16 bits are
-// available. hyalinePtrFits guards that assumption.
+// available. This is not a new assumption: freelist.go already requires
+// <=48-bit addresses for its tagged-pointer ABA scheme and rejects wider
+// address spaces at construction (ErrLA57, tagShift). Note that check samples a
+// single mapping, so it is weaker than a per-slab invariant;
+// TestHyalinePointerPacking re-checks the property against real slab addresses.
 type hyalineSlot struct {
 	_    [64]byte
 	head atomic.Uint64

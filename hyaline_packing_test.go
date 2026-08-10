@@ -5,6 +5,16 @@ import (
 	"unsafe"
 )
 
+// hyalinePtrFits reports whether a node address survives the 48-bit packing.
+//
+// Test-only. The production path does not check this: freelist.go already
+// requires <=48-bit addresses for its tagged-pointer ABA scheme and rejects
+// wider address spaces at construction (ErrLA57). That check samples one
+// mapping, so this asserts the property against real slab addresses instead.
+func hyalinePtrFits(p unsafe.Pointer) bool {
+	return uint64(uintptr(p))&^hyalineChainMask == 0
+}
+
 // The slot word packs an occupancy count above a 48-bit chain pointer. If a
 // node address ever exceeded 48 bits the chain would be silently truncated,
 // so assert the assumption against real allocations rather than trusting it.
