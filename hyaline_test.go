@@ -71,14 +71,17 @@ func TestHyalineEnterLeaveDifferentSlots(t *testing.T) {
 	hyalineEnter(&h, 5)
 	hyalineEnter(&h, 10)
 
-	if v := h.slots[0].head.Load(); hyalineCount(v) != 1 {
-		t.Fatalf("slot[0] = %#x, want count=1", v)
+	// Full-word equality, as the pre-packing version asserted: one caller
+	// inside and no chain queued. Checking only the count would drop half of
+	// what this test used to prove.
+	if v := h.slots[0].head.Load(); v != hyalinePack(1, 0) {
+		t.Fatalf("slot[0] = %#x, want count=1 chain=0", v)
 	}
-	if v := h.slots[5].head.Load(); hyalineCount(v) != 1 {
-		t.Fatalf("slot[5] = %#x, want count=1", v)
+	if v := h.slots[5].head.Load(); v != hyalinePack(1, 0) {
+		t.Fatalf("slot[5] = %#x, want count=1 chain=0", v)
 	}
-	if v := h.slots[10].head.Load(); hyalineCount(v) != 1 {
-		t.Fatalf("slot[10] = %#x, want count=1", v)
+	if v := h.slots[10].head.Load(); v != hyalinePack(1, 0) {
+		t.Fatalf("slot[10] = %#x, want count=1 chain=0", v)
 	}
 
 	// Leave all slots.
@@ -103,8 +106,8 @@ func TestHyalineSharedSlotEnterLeave(t *testing.T) {
 	hyalineEnter(&h, 0)
 	hyalineEnter(&h, 0) // second goroutine — occupancy becomes 2
 
-	if v := h.slots[0].head.Load(); hyalineCount(v) != 2 {
-		t.Fatalf("slot[0] = %#x, want count=2", v)
+	if v := h.slots[0].head.Load(); v != hyalinePack(2, 0) {
+		t.Fatalf("slot[0] = %#x, want count=2 chain=0", v)
 	}
 
 	// First goroutine leaves — the slot must remain occupied, because the
@@ -115,8 +118,8 @@ func TestHyalineSharedSlotEnterLeave(t *testing.T) {
 	if len(freed) != 0 {
 		t.Fatalf("first leave: expected 0 freed, got %d", len(freed))
 	}
-	if v := h.slots[0].head.Load(); hyalineCount(v) != 1 {
-		t.Fatalf("after first leave: slot[0] = %#x, want count=1 (second caller still inside)", v)
+	if v := h.slots[0].head.Load(); v != hyalinePack(1, 0) {
+		t.Fatalf("after first leave: slot[0] = %#x, want count=1 chain=0 (second caller still inside)", v)
 	}
 
 	// Second goroutine leaves — now the slot is released.
