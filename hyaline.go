@@ -6,7 +6,7 @@
 //
 // This implements the single-width CAS variant (lfsmr_cas1.h). In this variant:
 //
-//   - enter stores 0x1 to the slot (occupied flag, no pointer tracking)
+//   - enter increments the slot's occupancy count via CAS (no pointer tracking)
 //   - retire queues nodes into occupied slots via CAS, increments batch refs
 //   - leave drains all queued nodes, decrements batch refs, frees when zero
 //
@@ -28,6 +28,7 @@
 package memory
 
 import (
+	"runtime"
 	"sync/atomic"
 	"unsafe"
 )
@@ -38,15 +39,46 @@ const hyalineOrder = 6
 // hyalineK is the number of Hyaline vector slots.
 const hyalineK = 1 << hyalineOrder
 
+// hyalineChainMask is the low 48 bits: the queued-chain pointer.
+const hyalineChainMask = (uint64(1) << 48) - 1
+
+// hyalineCountShift is where the occupancy count starts.
+const hyalineCountShift = 48
+
+// hyalineMaxCount is the largest representable occupancy.
+const hyalineMaxCount = (uint64(1) << 16) - 1
+
+func hyalineChain(v uint64) uint64 { return v & hyalineChainMask }
+func hyalineCount(v uint64) uint64 { return v >> hyalineCountShift }
+
+func hyalinePack(count, chain uint64) uint64 {
+	return (count << hyalineCountShift) | (chain & hyalineChainMask)
+}
+
+// hyalinePtrFits reports whether a node address survives the 48-bit packing.
+//
+// This is the SAME invariant the freelist already enforces at construction for
+// its tagged-pointer ABA scheme (ErrLA57, freelist.go), so nodes reaching the
+// Hyaline layer are guaranteed to satisfy it. Retained for TestHyalinePointerPacking.
+func hyalinePtrFits(p unsafe.Pointer) bool {
+	return uint64(uintptr(p))&^hyalineChainMask == 0
+}
+
 
 // hyalineSlot is a single Hyaline vector slot, cache-line padded.
 //
-// State encoding:
+// State encoding — one word, so occupancy and the queued chain move together:
 //
-//	0x0         — slot is free (no reader, no queued nodes)
-//	0x1         — slot occupied (reader active, no queued nodes)
-//	node | 0x1  — slot occupied + queued node chain at node
-//	node         — slot not occupied, nodes queued (being drained by leave)
+//	bits  0..47  — head of the queued node chain (0 = empty)
+//	bits 48..63  — occupancy count: how many callers are currently inside
+//
+// A count rather than a flag is what makes Enter/Leave composable when two
+// callers map to the same slot: the chain is only drained when the LAST of
+// them leaves, so a batch can never be acknowledged while a caller that
+// entered before the retire is still inside.
+//
+// User-space pointers are 48-bit on amd64 and arm64, so the top 16 bits are
+// available. hyalinePtrFits guards that assumption.
 type hyalineSlot struct {
 	_    [64]byte
 	head atomic.Uint64
@@ -66,9 +98,29 @@ func hyalineHeaderInit(h *hyalineHeader) {
 	h.threshold.Store(hyalineK + 1)
 }
 
-// hyalineEnter marks a slot as occupied. The hot path is a single seq_cst store.
+// hyalineEnter marks a slot as occupied by one more caller.
+//
+// This must not clobber a chain queued by a concurrent retire, and must not
+// lose an existing occupant's presence, so it is a CAS loop rather than a
+// store. Uncontended it is one CAS.
 func hyalineEnter(h *hyalineHeader, slotIdx int) {
-	h.slots[slotIdx].head.Store(0x1)
+	slot := &h.slots[slotIdx]
+	for {
+		old := slot.head.Load()
+		count := hyalineCount(old)
+		if count == hyalineMaxCount {
+			// The count must stay exact: saturating here would make the
+			// matching Leave unable to decrement, pinning the slot as
+			// occupied forever and starving reclamation. Applying
+			// backpressure instead is correct, and only reachable with
+			// 65535 callers concurrently inside one slot.
+			runtime.Gosched()
+			continue
+		}
+		if slot.head.CompareAndSwap(old, hyalinePack(count+1, hyalineChain(old))) {
+			return
+		}
+	}
 }
 
 // ptrAt is a helper that loads a uint64 from off-heap memory at ptr+offset
@@ -91,7 +143,31 @@ func storePtr(ptr unsafe.Pointer, offset uintptr, val unsafe.Pointer) {
 func hyalineLeave(h *hyalineHeader, slotIdx int, freeFn func(batchHead unsafe.Pointer)) {
 	slot := &h.slots[slotIdx]
 
-	curr := slot.head.Swap(0) &^ 0x1
+	// Decrement occupancy, and take the queued chain only if we are the last
+	// caller out. Both happen in one CAS: if they were separate atomics, a
+	// caller entering between them could have its batch drained out from
+	// under it, which is the defect this replaces.
+	var curr uint64
+	for {
+		old := slot.head.Load()
+		count := hyalineCount(old)
+		if count == 0 {
+			// Unbalanced leave. Do nothing rather than free someone's chain.
+			return
+		}
+		if count > 1 {
+			// Others are still inside: leave the chain for the last one.
+			if slot.head.CompareAndSwap(old, hyalinePack(count-1, hyalineChain(old))) {
+				return
+			}
+			continue
+		}
+		// Last one out: clear occupancy and take the chain atomically.
+		if slot.head.CompareAndSwap(old, 0) {
+			curr = hyalineChain(old)
+			break
+		}
+	}
 	if curr == 0 {
 		return
 	}
@@ -123,9 +199,11 @@ func hyalineLeave(h *hyalineHeader, slotIdx int, freeFn func(batchHead unsafe.Po
 // hyalineDrainAll drains queued retired nodes from all Hyaline slots.
 // Unlike hyalineLeave, this is NOT tied to a reader's enter/exit cycle.
 // It atomically strips node chains from every slot while preserving the
-// occupation flag (0x1) for slots that have active readers. Called during
-// pool exhaustion to force immediate reclamation rather than waiting for
-// reader goroutines to cycle through hyalineLeave.
+// occupancy count for slots that have active callers. Slots with a nonzero
+// count are skipped entirely: acknowledging a batch on a live caller's behalf
+// could free memory it is still reading. Called during pool exhaustion to
+// force reclamation of idle slots rather than waiting for reader goroutines
+// to cycle through hyalineLeave.
 //
 //go:nocheckptr
 func hyalineDrainAll(h *hyalineHeader, freeFn func(batchHead unsafe.Pointer)) {
@@ -135,12 +213,18 @@ func hyalineDrainAll(h *hyalineHeader, freeFn func(batchHead unsafe.Pointer)) {
 		slot := &h.slots[i]
 		for {
 			old := slot.head.Load()
-			chain := old &^ 0x1
+			chain := hyalineChain(old)
 			if chain == 0 {
 				break
 			}
-			// Preserve the occupation flag so active readers stay protected.
-			newVal := old & 0x1
+			if hyalineCount(old) != 0 {
+				// Someone is inside. Draining here would acknowledge the
+				// batch on their behalf and could free memory they are still
+				// reading; their leave will drain it. Reclaiming less is the
+				// safe direction.
+				break
+			}
+			newVal := hyalinePack(hyalineCount(old), 0)
 			if slot.head.CompareAndSwap(old, newVal) {
 				curr := chain
 				for curr != 0 {
@@ -221,13 +305,13 @@ func hyalineRetireFlush(h *hyalineHeader, batch *hyalineBatch, freeFn func(batch
 
 		for {
 			old := slot.head.Load()
-			if old&0x1 == 0 {
+			if hyalineCount(old) == 0 {
 				break
 			}
 
-			newVal := uint64(uintptr(curr)) | 0x1
+			newVal := hyalinePack(hyalineCount(old), uint64(uintptr(curr)))
 			// Write the old chain head as the node's next pointer.
-			*(*uint64)(curr) = old &^ 0x1 // offset 0: next
+			*(*uint64)(curr) = hyalineChain(old) // offset 0: next
 
 			if slot.head.CompareAndSwap(old, newVal) {
 				adjs++

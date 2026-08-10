@@ -109,9 +109,11 @@ func (sfl *ShardedFreeList) hyalineFreeFn(batchHead unsafe.Pointer) {
 	}
 }
 
-// HyalineEnter marks a Hyaline vector slot as occupied. The hot path is a
-// single atomic store — no CAS, no fence. Call before reading a slot that
-// may be concurrently retired. The slotIdx should be the shard index.
+// HyalineEnter marks a Hyaline vector slot as occupied by one more caller.
+// The hot path is a single uncontended CAS: the count must be read-modify-write
+// so that concurrent callers sharing a slot compose, and so that a chain queued
+// by a concurrent retire is preserved. Call before reading a slot that may be
+// concurrently retired. The slotIdx should be the shard index.
 func (sfl *ShardedFreeList) HyalineEnter(slotIdx int) {
 	hyalineEnter(&sfl.hyHeader, slotIdx&(hyalineK-1))
 }
@@ -171,8 +173,13 @@ func (sfl *ShardedFreeList) Allocate() ([]byte, error) {
 				// Pool exhaustion: memory is stranded in per-shard Hyaline batches.
 				// Step 1: Force-flush all partial batches into Hyaline slot chains.
 				sfl.forceReclamation()
-				// Step 2: Drain all 64 Hyaline slots inline — extract node chains,
-				// decrement batch ref counts, and free batches synchronously.
+				// Step 2: Drain the UNOCCUPIED Hyaline slots inline — extract node
+				// chains, decrement batch ref counts, and free batches
+				// synchronously. Occupied slots are skipped on purpose:
+				// acknowledging a batch on a live caller's behalf could free
+				// memory it is still reading. Their own Leave will drain them,
+				// so under sustained occupancy this recovers less than it used
+				// to — reclaiming less is the safe direction.
 				hyalineDrainAll(&sfl.hyHeader, sfl.hyalineFreeFn)
 				count2, err2 = sfl.global.BatchAllocate(slots[:])
 				if count2 > 0 {

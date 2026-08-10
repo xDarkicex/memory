@@ -43,9 +43,9 @@ func TestHyalineEnterLeave(t *testing.T) {
 	// Enter slot 0.
 	hyalineEnter(&h, 0)
 
-	// Verify slot 0 is occupied.
-	if v := h.slots[0].head.Load(); v != 0x1 {
-		t.Fatalf("after enter: slot[0] = %#x, want 0x1", v)
+	// Verify slot 0 is occupied (occupancy is a count, not a flag).
+	if v := h.slots[0].head.Load(); hyalineCount(v) != 1 || hyalineChain(v) != 0 {
+		t.Fatalf("after enter: slot[0] = %#x, want count=1 chain=0", v)
 	}
 
 	// Leave slot 0 — no nodes queued, should be clean.
@@ -71,14 +71,14 @@ func TestHyalineEnterLeaveDifferentSlots(t *testing.T) {
 	hyalineEnter(&h, 5)
 	hyalineEnter(&h, 10)
 
-	if v := h.slots[0].head.Load(); v != 0x1 {
-		t.Fatalf("slot[0] = %#x, want 0x1", v)
+	if v := h.slots[0].head.Load(); hyalineCount(v) != 1 {
+		t.Fatalf("slot[0] = %#x, want count=1", v)
 	}
-	if v := h.slots[5].head.Load(); v != 0x1 {
-		t.Fatalf("slot[5] = %#x, want 0x1", v)
+	if v := h.slots[5].head.Load(); hyalineCount(v) != 1 {
+		t.Fatalf("slot[5] = %#x, want count=1", v)
 	}
-	if v := h.slots[10].head.Load(); v != 0x1 {
-		t.Fatalf("slot[10] = %#x, want 0x1", v)
+	if v := h.slots[10].head.Load(); hyalineCount(v) != 1 {
+		t.Fatalf("slot[10] = %#x, want count=1", v)
 	}
 
 	// Leave all slots.
@@ -101,23 +101,31 @@ func TestHyalineSharedSlotEnterLeave(t *testing.T) {
 
 	// Simulate two goroutines entering the same slot.
 	hyalineEnter(&h, 0)
-	hyalineEnter(&h, 0) // second goroutine — just re-stores 0x1
+	hyalineEnter(&h, 0) // second goroutine — occupancy becomes 2
 
-	if v := h.slots[0].head.Load(); v != 0x1 {
-		t.Fatalf("slot[0] = %#x, want 0x1", v)
+	if v := h.slots[0].head.Load(); hyalineCount(v) != 2 {
+		t.Fatalf("slot[0] = %#x, want count=2", v)
 	}
 
-	// First goroutine leaves — drains any nodes, clears slot.
+	// First goroutine leaves — the slot must remain occupied, because the
+	// second goroutine is still inside and anything queued here is still
+	// protecting it.
 	var freed []uint64
 	hyalineLeave(&h, 0, testFreeFn(&freed))
 	if len(freed) != 0 {
 		t.Fatalf("first leave: expected 0 freed, got %d", len(freed))
 	}
+	if v := h.slots[0].head.Load(); hyalineCount(v) != 1 {
+		t.Fatalf("after first leave: slot[0] = %#x, want count=1 (second caller still inside)", v)
+	}
 
-	// Second goroutine leaves — slot is already 0, should be a no-op.
+	// Second goroutine leaves — now the slot is released.
 	hyalineLeave(&h, 0, testFreeFn(&freed))
 	if len(freed) != 0 {
 		t.Fatalf("second leave: expected 0 freed, got %d", len(freed))
+	}
+	if v := h.slots[0].head.Load(); v != 0 {
+		t.Fatalf("after second leave: slot[0] = %#x, want 0", v)
 	}
 }
 
