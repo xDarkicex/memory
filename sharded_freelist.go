@@ -173,13 +173,15 @@ func (sfl *ShardedFreeList) Allocate() ([]byte, error) {
 				// Pool exhaustion: memory is stranded in per-shard Hyaline batches.
 				// Step 1: Force-flush all partial batches into Hyaline slot chains.
 				sfl.forceReclamation()
-				// Step 2: Drain the UNOCCUPIED Hyaline slots inline — extract node
-				// chains, decrement batch ref counts, and free batches
-				// synchronously. Occupied slots are skipped on purpose:
-				// acknowledging a batch on a live caller's behalf could free
-				// memory it is still reading. Their own Leave will drain them,
-				// so under sustained occupancy this recovers less than it used
-				// to — reclaiming less is the safe direction.
+				// Step 2: Drain the unoccupied Hyaline slots inline. Under the
+				// packed encoding this cannot currently recover anything —
+				// count == 0 implies chain == 0, so no unoccupied slot ever
+				// holds a chain (see hyalineDrainAll). Reclamation is entirely
+				// Leave-driven; Step 1 above is what actually helps, by
+				// flushing partial batches and yielding so active callers can
+				// leave and drain. Retained as a no-op safety net because it is
+				// correct for the state it handles and becomes live again under
+				// any scheme that lets a chain outlive a slot's occupancy.
 				hyalineDrainAll(&sfl.hyHeader, sfl.hyalineFreeFn)
 				count2, err2 = sfl.global.BatchAllocate(slots[:])
 				if count2 > 0 {

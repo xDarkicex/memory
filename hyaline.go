@@ -190,14 +190,25 @@ func hyalineLeave(h *hyalineHeader, slotIdx int, freeFn func(batchHead unsafe.Po
 	}
 }
 
-// hyalineDrainAll drains queued retired nodes from all Hyaline slots.
-// Unlike hyalineLeave, this is NOT tied to a reader's enter/exit cycle.
-// It atomically strips node chains from every slot while preserving the
-// occupancy count for slots that have active callers. Slots with a nonzero
-// count are skipped entirely: acknowledging a batch on a live caller's behalf
-// could free memory it is still reading. Called during pool exhaustion to
-// force reclamation of idle slots rather than waiting for reader goroutines
-// to cycle through hyalineLeave.
+// hyalineDrainAll drains queued retired nodes from unoccupied Hyaline slots.
+// Unlike hyalineLeave, this is NOT tied to a reader's enter/exit cycle. Slots
+// with a nonzero count are skipped: acknowledging a batch on a live caller's
+// behalf could free memory it is still reading.
+//
+// IT CANNOT CURRENTLY RECLAIM ANYTHING, and that is not an oversight. With the
+// packed encoding, count == 0 implies chain == 0: a chain is only ever deposited
+// into a slot with count > 0 (hyalineRetireFlush), and the only transition into
+// count == 0 is the last-caller-out branch of hyalineLeave, which takes the
+// chain in the same CAS that clears the count. So the state this function acts
+// on — unoccupied but holding a chain — is unreachable, and reclamation is
+// entirely Leave-driven.
+//
+// Before the packed encoding this function did fire, on OCCUPIED slots, which
+// is precisely the use-after-free the encoding removes. It is kept rather than
+// deleted because it is correct for the state it handles, costs one load per
+// slot on an already-failing allocation path, and becomes live again under any
+// scheme that lets a chain outlive its slot's occupancy — the era/epoch design
+// needed to fix the residual starvation is exactly such a scheme.
 //
 //go:nocheckptr
 func hyalineDrainAll(h *hyalineHeader, freeFn func(batchHead unsafe.Pointer)) {
