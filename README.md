@@ -26,7 +26,7 @@ Package `memory` provides four off-heap allocators and two off-heap maps:
 
 Allocations are served from mmap'd slabs; the Go GC never scans this memory.
 Safe memory reclamation (SMR) for concurrent workloads is provided by Hyaline
-(PLDI 2021), a reference-counting scheme with a single-store hot path.
+(PLDI 2021), a reference-counting scheme with a single-CAS Enter hot path.
 
 ## Why use this
 
@@ -236,8 +236,8 @@ sfl, err := memory.NewShardedFreeList(cfg, 64, numShards)
 slot, err := sfl.Allocate()           // shard cache → batch refill → global
 err := sfl.Deallocate(slot)           // fast path: shard cache (zero atomics)
 err := sfl.Retire(slot)               // Hyaline SMR path (see contracts below)
-sfl.HyalineEnter(shardIdx)            // protect concurrent readers
-sfl.HyalineLeave(shardIdx)            // drain retired nodes, decrement refs
+guard, err := sfl.HyalineEnter(shardIdx) // capture this protection interval
+err = sfl.HyalineLeave(guard)          // acknowledge exactly that interval
 stats := sfl.Stats()
 sfl.Reset()                            // bulk-free + refresh PID state
 sfl.Free()                             // release mmap + unregister PID state
@@ -359,37 +359,50 @@ Violating any of them causes use-after-free data corruption.
 
 #### Enter/Leave pairing
 
-Every `HyalineEnter` **MUST** be paired with exactly one `HyalineLeave`.
+Every successful `HyalineEnter` **MUST** be paired with exactly one
+`HyalineLeave`, using the exact opaque handle returned by Enter. Handles may
+not be reused, copied for multiple Leaves, or substituted with a shard index.
 
 ```go
-sfl.HyalineEnter(shardIdx)
+guard, err := sfl.HyalineEnter(shardIdx)
+if err != nil { return err }
 // ... read shared memory ...
-sfl.HyalineLeave(shardIdx) // REQUIRED: paired with Enter
+if err := sfl.HyalineLeave(guard); err != nil { return err }
 ```
+
+Multiple callers may safely share a preferred slot. Enter atomically couples
+the slot's active-reference count with its retirement-list pointer and stores
+the pointer snapshot in the handle. If one slot reaches its checked 16-bit
+reference limit, Enter probes the remaining 63 slots; it returns
+`ErrHyalineSaturated` only if all are full. Counters never saturate or wrap.
 
 #### Retire ordering
 
-`Retire` **MUST NOT** be called while the slot is still reachable by readers
-that entered the corresponding Hyaline slot. The correct pattern is:
+`Retire` **MUST NOT** be called while the slot remains published where an
+operation starting after the Retire can acquire it. Unlink it from the shared
+structure first. Readers whose protection intervals already overlap the
+unlink may retain local pointers; Hyaline exists to keep those readers safe.
+The correct pattern is:
 
 ```go
 // CORRECT: unlink from shared structure, then retire
-sfl.HyalineEnter(shardIdx)
+guard, err := sfl.HyalineEnter(shardIdx)
+if err != nil { return err }
 slot, _ := sfl.Allocate()
 // ... use slot, possibly publish it ...
 // Remove from shared structure BEFORE retiring
 liveMu.Lock()
 delete(liveSet, slot)
 liveMu.Unlock()
-sfl.Retire(slot)       // safe: no reader can reach this slot
-sfl.HyalineLeave(shardIdx)
+sfl.Retire(slot)       // existing readers remain protected until their Leave
+sfl.HyalineLeave(guard)
 ```
 
 ```go
 // WRONG: retiring while still reachable — reader UAF risk
-sfl.HyalineEnter(shardIdx)
+guard, _ := sfl.HyalineEnter(shardIdx)
 sfl.Retire(slot)       // UNSAFE: slot still in liveSet, readers can access it
-sfl.HyalineLeave(shardIdx)
+sfl.HyalineLeave(guard)
 ```
 
 #### Reader access window
@@ -401,13 +414,14 @@ not access memory after calling `HyalineLeave`.
 
 ```go
 // Reader goroutine
-sfl.HyalineEnter(shardIdx)
+guard, err := sfl.HyalineEnter(shardIdx)
+if err != nil { return err }
 liveMu.RLock()
 for _, ptr := range livePtrs {
     _ = *(*uint64)(ptr) // safe: protected by Enter
 }
 liveMu.RUnlock()
-sfl.HyalineLeave(shardIdx)
+sfl.HyalineLeave(guard)
 // UNSAFE to access ptrs after Leave
 ```
 
@@ -439,6 +453,9 @@ and use it before your second deallocate.
 | `ErrInvalidDeallocation` | Slot size mismatch or pointer outside any slab |
 | `ErrDoubleDeallocation` | Slot freed or retired twice |
 | `ErrLA57` | 5-level paging detected; tagged pointers require ≤48-bit virtual addresses |
+| `ErrHyalineSaturated` | Every Hyaline slot has 65,535 active handles |
+| `ErrInvalidHyalineHandle` | Zero-value or foreign-allocator Hyaline handle |
+| `ErrUnbalancedHyalineLeave` | Handle's slot has no active reservation |
 | `ErrPoolFreed` | Pool has been freed |
 | `ErrFreelistFreed` | FreeList has been freed |
 | `ErrArenaCapacityExceeded`| Arena slice capacity exceeded |
@@ -714,9 +731,9 @@ macOS uses `MADV_FREE` (lazy).
 | FreeList.Allocate | O(1), lock-free CAS | None |
 | ShardedFreeList.Allocate (cache hit) | O(1), zero atomics | None |
 | ShardedFreeList.Allocate (batch refill) | O(1), lock-free CAS | None |
-| ShardedFreeList.Retire | O(1) amortized, lock-free CAS | `batchMu` (per-shard, uncontended) |
-| HyalineEnter | O(1), single atomic store | None |
-| HyalineLeave | O(nodes in slot chain) | None |
+| ShardedFreeList.Retire | O(1) amortized; slot publication uses lock-free CAS | `batchMu` (per-shard) |
+| HyalineEnter | O(1), one uncontended CAS; bounded 64-slot probe on saturation | None |
+| HyalineLeave | O(batches retired during this protection interval) | None |
 | PID controller | O(1) every 100ms, background | None |
 | Reset | O(n slabs) munmap | None |
 
@@ -727,7 +744,10 @@ macOS uses `MADV_FREE` (lazy).
 allocator's Hyaline batch flush threshold from its default of 65 down to as low
 as 1. When a pool drops below 20% free capacity, that allocator's PID state
 forces partial batches to flush sooner, preventing the exhaustion cliff that
-occurs with a static threshold. The hot path (`hyalineRetire`) sees only a
+occurs with a static threshold. Before publishing an undersized batch, Hyaline
+snapshots the active slots and proves that the batch has at least one intrusive
+list node for each of them; otherwise the batch remains unpublished and intact.
+The hot path (`hyalineRetire`) sees only a
 single `atomic.Uint64.Load` — zero additional contention or branching.
 
 The scheduler is shared process-wide to avoid one ticker goroutine per

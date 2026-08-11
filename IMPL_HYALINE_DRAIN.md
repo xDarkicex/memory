@@ -1,5 +1,11 @@
 # Implementation spec: Inline Hyaline drain for exhaustion recovery
 
+> **Superseded and unsafe.** This historical plan's `hyalineDrainAll` design
+> can acknowledge retired nodes on behalf of active readers and cause
+> use-after-free. It must not be implemented or restored. The replacement
+> shared-slot protocol and exhaustion argument are documented in
+> [`docs/hyaline-correctness.md`](docs/hyaline-correctness.md).
+
 ## Problem
 
 Under extreme load (256 goroutines, 128MB pool, 256 shards), the `ShardedFreeList` hits a transient exhaustion stall lasting 3–6 seconds. Throughput drops from 12.6M ops/sec to 12.5M ops/sec, errors freeze, and the pool takes multiple seconds to self-recover. Zero corruption occurs, and recovery eventually succeeds — but the latency is unacceptable.

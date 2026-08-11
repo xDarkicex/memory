@@ -458,6 +458,39 @@ func TestNewFreeListSlotSizeMinimum(t *testing.T) {
 	}
 }
 
+func TestPackedRegionFits(t *testing.T) {
+	if unsafe.Sizeof(uintptr(0)) < 8 {
+		if !packedRegionFits(0x1000, 0x2000) {
+			t.Fatal("ordinary 32-bit region did not fit")
+		}
+		if packedRegionFits(0x1000, 0) {
+			t.Fatal("empty region reported as fitting")
+		}
+		return
+	}
+	limit64 := uint64(ptrMask)
+	limit := uintptr(limit64)
+	tests := []struct {
+		name string
+		base uintptr
+		size uint64
+		want bool
+	}{
+		{name: "ordinary", base: 0x1000, size: 0x2000, want: true},
+		{name: "last-byte", base: limit, size: 1, want: true},
+		{name: "crosses-boundary", base: limit, size: 2, want: false},
+		{name: "base-too-high", base: limit + 1, size: 1, want: false},
+		{name: "empty", base: 0x1000, size: 0, want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := packedRegionFits(tc.base, tc.size); got != tc.want {
+				t.Fatalf("packedRegionFits(%#x, %#x) = %v, want %v", tc.base, tc.size, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestFreeListGenerationTableDoesNotScaleGoHeap(t *testing.T) {
 	// A 512 MiB/64 B FreeList needs an 64 MiB generation table. That table is
 	// allocator metadata and must be mmap-backed: putting it on the Go heap

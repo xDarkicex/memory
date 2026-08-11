@@ -229,7 +229,7 @@ func NewFreeList(cfg FreeListConfig, align uint64) (*FreeList, error) {
 		_ = fl.freeSlotGenerations()
 		return nil, fmt.Errorf("cannot validate VA space: %w", err)
 	}
-	if uintptr(unsafe.Pointer(&data[0]))>>tagShift != 0 {
+	if !packedRegionFits(uintptr(unsafe.Pointer(&data[0])), uint64(len(data))) {
 		munmap(data)
 		_ = fl.freeSlotGenerations()
 		return nil, ErrLA57
@@ -285,6 +285,11 @@ func (fl *FreeList) growSlab() error {
 	if err != nil {
 		fl.reserved.Add(-slabSize)
 		return ErrMmapFailed
+	}
+	if !packedRegionFits(uintptr(unsafe.Pointer(&data[0])), uint64(len(data))) {
+		_ = munmap(data)
+		fl.reserved.Add(-slabSize)
+		return ErrLA57
 	}
 
 	slotSize := fl.cfg.SlotSize
@@ -377,6 +382,17 @@ const (
 	tagShift = 48
 	ptrMask  = (1 << 48) - 1
 )
+
+// packedRegionFits reports whether every address in a non-empty region can be
+// represented by the lower 48 bits of the allocator's packed pointer words.
+// Checking the end as well as the base makes the premise hold even for a
+// mapping that straddles the 2^48 boundary.
+func packedRegionFits(base uintptr, size uint64) bool {
+	if size == 0 || uint64(base) > uint64(ptrMask) {
+		return false
+	}
+	return size-1 <= uint64(ptrMask)-uint64(base)
+}
 
 //go:nocheckptr
 func packTaggedPtr(ptr unsafe.Pointer, gen uint16) uint64 {

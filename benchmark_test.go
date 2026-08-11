@@ -224,7 +224,7 @@ func BenchmarkPoolVsArenaThroughput(b *testing.B) {
 		b.Fatalf("NewPool failed: %v", err)
 	}
 
-	arena, err := NewArena(8 * 1024 * 1024, 64)
+	arena, err := NewArena(8*1024*1024, 64)
 	if err != nil {
 		b.Fatalf("NewArena failed: %v", err)
 	}
@@ -897,9 +897,9 @@ func BenchmarkShardedHotPathHyaline(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		sfl.HyalineEnter(shardIdx)
+		handle := mustSFLHyalineEnter(b, sfl, shardIdx)
 		sink = slot[0]
-		sfl.HyalineLeave(shardIdx)
+		mustSFLHyalineLeave(b, sfl, handle)
 
 		if err := sfl.Retire(slot); err != nil {
 			b.Fatal(err)
@@ -972,9 +972,16 @@ func BenchmarkShardedConcurrentHyaline(b *testing.B) {
 				return
 			}
 
-			sfl.HyalineEnter(shardIdx)
+			handle, err := sfl.HyalineEnter(shardIdx)
+			if err != nil {
+				b.Errorf("HyalineEnter failed: %v", err)
+				return
+			}
 			_ = slot[0]
-			sfl.HyalineLeave(shardIdx)
+			if err := sfl.HyalineLeave(handle); err != nil {
+				b.Errorf("HyalineLeave failed: %v", err)
+				return
+			}
 
 			if err := sfl.Retire(slot); err != nil {
 				b.Errorf("Retire failed: %v", err)

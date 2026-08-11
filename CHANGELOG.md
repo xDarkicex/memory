@@ -1,5 +1,44 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **Shared-slot Hyaline protocol replaced with the reference algorithm.**
+  `HyalineEnter` now returns an opaque `HyalineHandle`, and `HyalineLeave`
+  consumes that handle. This is an intentional API break: a shard index alone
+  cannot identify the retirement-list interval that a caller must acknowledge.
+  The slot head atomically couples a checked active-reference count with its
+  retirement-list pointer, using the allocator's existing 48-bit pointer
+  invariant.
+
+### Fixed
+
+- Multiple concurrent callers may now safely share one Hyaline slot. Enter no
+  longer overwrites a queued chain, Leave cannot clear another caller's
+  protection, and predecessor batches can be reclaimed while a slot remains
+  continuously occupied.
+- Removed the unsafe out-of-band slot drain. A queued batch is acknowledged
+  only by handles whose protection intervals overlap it.
+- Undersized adaptive/exhaustion batches can no longer omit active slots.
+  Publication first snapshots active slots and is refused unless the batch has
+  one intrusive representative per observed active slot. Exhaustion recovery
+  consolidates per-shard partial batches into always-publishable batches.
+- Hyaline reference counts cannot wrap. Enter probes alternate slots when its
+  preferred slot reaches the checked 16-bit limit and reports
+  `ErrHyalineSaturated` if all slots are full.
+- Zero-value and cross-allocator handles are rejected before touching slot
+  state. Every allocated slab is checked in full against the packed 48-bit
+  address range, rather than relying on one representative mmap at startup.
+- `ShardedFreeList` now uses the normalized/aligned slot geometry returned by
+  its underlying `FreeList`, reserves all 44 bytes of intrusive metadata, and
+  enforces the 8-byte slot alignment required by atomic `NRef` updates.
+- Concurrent batch refills no longer lose slots when a bounded per-shard
+  `fresh` cache fills between refill and insertion; overflow ownership is
+  returned to the global freelist. Fresh slots also copy their authoritative
+  slab index into the sharded metadata word instead of preserving stale
+  payload bytes.
+
 ## [v1.2.5] — 2026-07-20
 
 ### Fixed

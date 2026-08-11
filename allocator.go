@@ -20,6 +20,9 @@ var (
 	ErrArenaCapacityExceeded  = errors.New("arena slice capacity exceeded")
 	ErrSlotTooSmall           = errors.New("slot too small: sizeof(T)+12 exceeds SlotSize")
 	ErrLA57                   = errors.New("tagged-pointer ABA scheme requires <=48-bit virtual addresses; LA57 kernel detected")
+	ErrHyalineSaturated       = errors.New("all Hyaline slots are saturated")
+	ErrInvalidHyalineHandle   = errors.New("invalid Hyaline handle")
+	ErrUnbalancedHyalineLeave = errors.New("HyalineLeave has no matching active reservation")
 )
 
 // PageSize is the actual system page size obtained via OS syscall.

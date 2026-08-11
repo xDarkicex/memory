@@ -1,252 +1,393 @@
-// Package memory — Hyaline safe memory reclamation (PLDI 2021).
+// Package memory implements the shared-slot Hyaline reclamation algorithm
+// described in PLDI 2021, Figure 7 (the double-width-CAS variant).
 //
-// Hyaline replaces hazard pointers for the ShardedFreeList. Reference counting
-// happens only during reclamation, not during object access. The hot path
-// (enter) is a single atomic store with no fence or CAS.
+// The original implementation in this package used the Hyaline-1 single-bit
+// slot encoding while allowing multiple callers to share a slot. Hyaline-1
+// requires a unique slot per concurrent caller; sharing it loses protection
+// and can orphan retirement chains. This implementation instead couples the
+// active-reference count (HRef) and retirement-list head (HPtr) in one atomic
+// word and returns the HPtr snapshot from Enter as an opaque handle. Leave uses
+// that handle as the inclusive end marker of the retirement sublist that the
+// caller must acknowledge.
 //
-// This implements the single-width CAS variant (lfsmr_cas1.h). In this variant:
+// State packing uses the same <=48-bit virtual-address invariant already
+// required by FreeList's ABA-tagged head:
 //
-//   - enter stores 0x1 to the slot (occupied flag, no pointer tracking)
-//   - retire queues nodes into occupied slots via CAS, increments batch refs
-//   - leave drains all queued nodes, decrements batch refs, frees when zero
+//	bits  0..47  HPtr: retirement-list head
+//	bits 48..63  HRef: active callers in this shared slot
 //
-// Reference counting model (CAS1):
-//
-//	refs starts at 0 in the batch-head node (the first node added to the batch,
-//	a.k.a. batch.last). When a batch is retired, refs += (number of slots that
-//	were occupied and received a node from this batch). Each leave that drains
-//	a node from this batch does fetch_sub(1) on refs. When refs reaches 0,
-//	all slots have acknowledged and the batch is safe to free.
-//
-//	If no slots are occupied at retire time (adjs == 0), the batch is freed
-//	immediately — no goroutine could be accessing the nodes.
-//
-// The key guarantee: a goroutine that enters slot X before retire and leaves
-// after retire will drain the nodes queued to slot X during its leave. Nodes
-// are never freed until all counted slots have acknowledged via leave.
-
+// All transitions of HRef and HPtr are a single atomic CAS. HRef is never
+// allowed to wrap: Enter probes another slot if its preferred slot is full and
+// reports saturation if every slot is full.
 package memory
 
 import (
+	"math/bits"
 	"sync/atomic"
 	"unsafe"
 )
 
-// hyalineOrder is log2(number of slots). k = 2^order = 64 slots.
 const hyalineOrder = 6
-
-// hyalineK is the number of Hyaline vector slots.
 const hyalineK = 1 << hyalineOrder
 
+const (
+	hyalinePtrMask  = (uint64(1) << 48) - 1
+	hyalineRefShift = 48
+	hyalineMaxRefs  = (uint64(1) << 16) - 1
 
-// hyalineSlot is a single Hyaline vector slot, cache-line padded.
-//
-// State encoding:
-//
-//	0x0         — slot is free (no reader, no queued nodes)
-//	0x1         — slot occupied (reader active, no queued nodes)
-//	node | 0x1  — slot occupied + queued node chain at node
-//	node         — slot not occupied, nodes queued (being drained by leave)
+	// Adding hyalineAdjustment once for every one of the 2^hyalineOrder
+	// slots wraps an unsigned 64-bit reference count back to zero. This is the
+	// Adjs constant from Figure 7 of the Hyaline paper.
+	hyalineAdjustment = uint64(1) << (64 - hyalineOrder)
+
+	// The reference algorithm requires at least k+1 nodes per normal batch:
+	// at most k nodes are used as per-slot list entries and one carries NRef.
+	// This implementation keeps Next and NRef in distinct fields, allowing the
+	// NRef node to double as a representative in the safe-partial extension.
+	hyalineBatchThreshold = hyalineK + 1
+)
+
+// HyalineHandle identifies one successful shared-slot reservation. Its fields
+// are deliberately private: only HyalineEnter can construct a valid handle.
+// Handles are values and must be consumed exactly once by HyalineLeave.
+type HyalineHandle struct {
+	owner *hyalineHeader
+	slot  uint16
+	end   uint64
+}
+
+func hyalinePtr(v uint64) uint64  { return v & hyalinePtrMask }
+func hyalineRefs(v uint64) uint64 { return v >> hyalineRefShift }
+
+func hyalineHead(refs, ptr uint64) uint64 {
+	return refs<<hyalineRefShift | ptr&hyalinePtrMask
+}
+
 type hyalineSlot struct {
 	_    [64]byte
 	head atomic.Uint64
 }
 
-// hyalineHeader manages k Hyaline slots shared across all shards.
 type hyalineHeader struct {
-	slots     [hyalineK]hyalineSlot
+	slots [hyalineK]hyalineSlot
+
+	// A lower adaptive threshold requests an early flush. Early publication is
+	// still safe because hyalineRetireFlush first snapshots active slots and
+	// refuses a batch with fewer representative nodes than that snapshot.
 	threshold atomic.Uint64
 }
 
-// hyalineHeaderInit prepares the shared slot vector.
 func hyalineHeaderInit(h *hyalineHeader) {
-	for i := 0; i < hyalineK; i++ {
+	for i := range h.slots {
 		h.slots[i].head.Store(0)
 	}
-	h.threshold.Store(hyalineK + 1)
+	h.threshold.Store(hyalineBatchThreshold)
 }
 
-// hyalineEnter marks a slot as occupied. The hot path is a single seq_cst store.
-func hyalineEnter(h *hyalineHeader, slotIdx int) {
-	h.slots[slotIdx].head.Store(0x1)
+// hyalineEnter atomically increments HRef and returns the HPtr snapshot that
+// bounds this caller's protection interval. If the preferred slot's 16-bit
+// HRef is full, other slots are probed; no counter is ever saturated or
+// wrapped.
+func hyalineEnter(h *hyalineHeader, preferred int) (HyalineHandle, error) {
+	start := preferred & (hyalineK - 1)
+	for probe := 0; probe < hyalineK; probe++ {
+		slotIdx := (start + probe) & (hyalineK - 1)
+		slot := &h.slots[slotIdx]
+		for {
+			old := slot.head.Load()
+			refs := hyalineRefs(old)
+			if refs == hyalineMaxRefs {
+				break
+			}
+			if slot.head.CompareAndSwap(old, hyalineHead(refs+1, hyalinePtr(old))) {
+				return HyalineHandle{owner: h, slot: uint16(slotIdx), end: hyalinePtr(old)}, nil
+			}
+		}
+	}
+	return HyalineHandle{}, ErrHyalineSaturated
 }
 
-// ptrAt is a helper that loads a uint64 from off-heap memory at ptr+offset
-// and converts it to unsafe.Pointer. This is the materialization point for
-// pointers stored in off-heap node metadata.
+// ptrAt loads a uint64 from off-heap memory at ptr+offset and materializes it
+// as an unsafe.Pointer.
+//
 //go:nocheckptr
 func ptrAt(ptr unsafe.Pointer, offset uintptr) unsafe.Pointer {
 	val := *(*uint64)(unsafe.Add(ptr, offset))
 	return unsafe.Pointer(uintptr(val))
 }
 
-// storePtr writes a pointer as uint64 at ptr+offset.
+// storePtr writes an off-heap pointer as uint64 at ptr+offset.
+//
 //go:nocheckptr
 func storePtr(ptr unsafe.Pointer, offset uintptr, val unsafe.Pointer) {
 	*(*uint64)(unsafe.Add(ptr, offset)) = uint64(uintptr(val))
 }
 
-// hyalineLeave clears the occupied flag and drains any queued retired nodes.
-//go:nocheckptr
-func hyalineLeave(h *hyalineHeader, slotIdx int, freeFn func(batchHead unsafe.Pointer)) {
-	slot := &h.slots[slotIdx]
+// hyalineFreeList defers callbacks until the current traversal/retirement
+// transition is complete. A batch head's offset 0 is no longer needed after
+// its NRef reaches zero, so it is reused as the local free-list link.
+type hyalineFreeList struct {
+	head unsafe.Pointer
+}
 
-	curr := slot.head.Swap(0) &^ 0x1
-	if curr == 0 {
-		return
-	}
+func (list *hyalineFreeList) add(batchHead unsafe.Pointer) {
+	storePtr(batchHead, 0, list.head)
+	list.head = batchHead
+}
 
-	var freeList unsafe.Pointer
-	for curr != 0 {
-		// Materialize node pointer from the slot's uint64 value.
-		nodePtr := unsafe.Pointer(uintptr(curr))
-
-		next := *(*uint64)(nodePtr)                // offset 0: next in chain
-		batchHead := ptrAt(nodePtr, 8)             // offset 8: batch_head → batch head
-		refsPtr := (*int64)(unsafe.Add(batchHead, 24)) // offset 24: refs
-
-		if atomic.AddInt64(refsPtr, -1) == 0 {
-			storePtr(batchHead, 0, freeList)
-			freeList = batchHead
-		}
-
-		curr = next
-	}
-
-	for freeList != nil {
-		batchHead := freeList
-		freeList = ptrAt(batchHead, 0) // offset 0: next in free list
+func (list *hyalineFreeList) free(freeFn func(batchHead unsafe.Pointer)) {
+	for list.head != nil {
+		batchHead := list.head
+		list.head = ptrAt(batchHead, 0)
 		freeFn(batchHead)
 	}
 }
 
-// hyalineDrainAll drains queued retired nodes from all Hyaline slots.
-// Unlike hyalineLeave, this is NOT tied to a reader's enter/exit cycle.
-// It atomically strips node chains from every slot while preserving the
-// occupation flag (0x1) for slots that have active readers. Called during
-// pool exhaustion to force immediate reclamation rather than waiting for
-// reader goroutines to cycle through hyalineLeave.
+// hyalineAdjust applies a signed/unsigned reference adjustment to the batch
+// represented by node. Go integer overflow is defined modulo 2^64, matching
+// the reference algorithm's unsigned NRef arithmetic.
 //
 //go:nocheckptr
-func hyalineDrainAll(h *hyalineHeader, freeFn func(batchHead unsafe.Pointer)) {
-	var freeList unsafe.Pointer
-
-	for i := 0; i < hyalineK; i++ {
-		slot := &h.slots[i]
-		for {
-			old := slot.head.Load()
-			chain := old &^ 0x1
-			if chain == 0 {
-				break
-			}
-			// Preserve the occupation flag so active readers stay protected.
-			newVal := old & 0x1
-			if slot.head.CompareAndSwap(old, newVal) {
-				curr := chain
-				for curr != 0 {
-					nodePtr := unsafe.Pointer(uintptr(curr))
-					next := *(*uint64)(nodePtr)              // offset 0: next
-					batchHead := ptrAt(nodePtr, 8)           // offset 8: batch_head
-					refsPtr := (*int64)(unsafe.Add(batchHead, 24)) // offset 24: refs
-
-					if atomic.AddInt64(refsPtr, -1) == 0 {
-						storePtr(batchHead, 0, freeList)
-						freeList = batchHead
-					}
-					curr = next
-				}
-				break
-			}
-		}
+func hyalineAdjust(node unsafe.Pointer, adjustment uint64, freeList *hyalineFreeList) {
+	if node == nil {
+		return
 	}
-
-	for freeList != nil {
-		batchHead := freeList
-		freeList = ptrAt(batchHead, 0)
-		freeFn(batchHead)
+	batchHead := ptrAt(node, 8)
+	refsPtr := (*uint64)(unsafe.Add(batchHead, 24))
+	if atomic.AddUint64(refsPtr, adjustment) == 0 {
+		freeList.add(batchHead)
 	}
 }
 
-// hyalineBatch is a per-shard accumulation buffer for retired nodes.
+// hyalineTraverse acknowledges every retirement-list node from start through
+// end, inclusively. end is the HPtr snapshot captured by Enter. The inclusive
+// endpoint is what keeps the handle node protected from ABA until this caller
+// has finished reading it.
+//
+//go:nocheckptr
+func hyalineTraverse(start, end unsafe.Pointer, freeList *hyalineFreeList) {
+	for curr := start; curr != nil; {
+		next := ptrAt(curr, 0)
+		hyalineAdjust(curr, ^uint64(0), freeList) // NRef -= 1
+		if uint64(uintptr(curr)) == uint64(uintptr(end)) {
+			return
+		}
+		curr = next
+	}
+}
+
+// hyalineLeave atomically decrements HRef. The current first node is accounted
+// for by HRef itself; older nodes are acknowledged by traversing back through
+// the caller's captured handle. When the last caller leaves, HPtr is detached
+// in the same CAS and its batch receives this slot's Adjs contribution.
+//
+//go:nocheckptr
+func hyalineLeave(h *hyalineHeader, handle HyalineHandle, freeFn func(batchHead unsafe.Pointer)) error {
+	if handle.owner != h || int(handle.slot) >= hyalineK || handle.end&^hyalinePtrMask != 0 {
+		return ErrInvalidHyalineHandle
+	}
+
+	slot := &h.slots[handle.slot]
+	var curr, next unsafe.Pointer
+	var wasLast bool
+
+	for {
+		old := slot.head.Load()
+		refs := hyalineRefs(old)
+		if refs == 0 {
+			return ErrUnbalancedHyalineLeave
+		}
+
+		currBits := hyalinePtr(old)
+		curr = unsafe.Pointer(uintptr(currBits))
+		if currBits != handle.end && curr != nil {
+			next = ptrAt(curr, 0)
+		} else {
+			next = nil
+		}
+
+		newPtr := currBits
+		wasLast = refs == 1
+		if wasLast {
+			newPtr = 0
+		}
+		if slot.head.CompareAndSwap(old, hyalineHead(refs-1, newPtr)) {
+			break
+		}
+	}
+
+	var freeList hyalineFreeList
+	if wasLast && curr != nil {
+		hyalineAdjust(curr, hyalineAdjustment, &freeList)
+	}
+	if uint64(uintptr(curr)) != handle.end {
+		hyalineTraverse(next, unsafe.Pointer(uintptr(handle.end)), &freeList)
+	}
+	freeList.free(freeFn)
+	return nil
+}
+
+// hyalineBatch is a per-shard accumulation buffer. first is newest, last is
+// oldest and is also the batch's NRef node.
 type hyalineBatch struct {
-	first   unsafe.Pointer // most-recently-added node
-	last    unsafe.Pointer // first-added node (batch head)
+	first   unsafe.Pointer
+	last    unsafe.Pointer
 	counter uint64
 }
 
-// hyalineBatchInit resets a batch to empty.
 func hyalineBatchInit(b *hyalineBatch) {
 	b.first = nil
+	b.last = nil
 	b.counter = 0
 }
 
-// hyalineRetire appends a node to the per-shard batch.
+// hyalineBatchAppend concatenates src after dst's oldest node. Both batches
+// are unpublished and exclusively owned by their shard locks.
+func hyalineBatchAppend(dst, src *hyalineBatch) {
+	if src.counter == 0 {
+		return
+	}
+	if dst.counter == 0 {
+		*dst = *src
+		hyalineBatchInit(src)
+		return
+	}
+	storePtr(dst.last, 16, src.first)
+	dst.last = src.last
+	dst.counter += src.counter
+	hyalineBatchInit(src)
+}
+
+// hyalineBatchTake removes the first count nodes from src. It is used only on
+// unpublished batches while every shard batch lock is held.
+func hyalineBatchTake(src *hyalineBatch, count uint64) hyalineBatch {
+	if count == 0 || count > src.counter {
+		return hyalineBatch{}
+	}
+
+	first := src.first
+	last := first
+	for i := uint64(1); i < count; i++ {
+		last = ptrAt(last, 16)
+	}
+	next := ptrAt(last, 16)
+	storePtr(last, 16, nil)
+
+	result := hyalineBatch{first: first, last: last, counter: count}
+	src.first = next
+	src.counter -= count
+	if src.counter == 0 {
+		src.last = nil
+	}
+	return result
+}
+
+// hyalineBatchBind makes every node refer to the batch's NRef node. This is
+// normally established incrementally by hyalineRetire; force reclamation calls
+// it after merging and splitting per-shard partial batches.
+func hyalineBatchBind(batch *hyalineBatch) {
+	if batch.counter == 0 {
+		return
+	}
+	curr := batch.first
+	for i := uint64(0); i < batch.counter; i++ {
+		storePtr(curr, 8, batch.last)
+		curr = ptrAt(curr, 16)
+	}
+}
+
 //go:nocheckptr
 func hyalineRetire(h *hyalineHeader, batch *hyalineBatch, node unsafe.Pointer, freeFn func(batchHead unsafe.Pointer)) {
 	if batch.first == nil {
 		batch.last = node
-		// Initialize refs to 0 (offset 24). Previously this was implicitly zeroed 
-		// because refs shared the batch_next field, which got set to batch.first (nil).
-		*(*int64)(unsafe.Add(node, 24)) = 0
+		*(*uint64)(unsafe.Add(node, 24)) = 0 // NRef
 	}
-	
-	// Unconditionally set batch_head at offset 8 to batch.last
-	storePtr(node, 8, batch.last) // offset 8: batch_head → batch.last
-	storePtr(node, 16, batch.first) // offset 16: batch_next → previous first
+
+	storePtr(node, 8, batch.last)   // NRefNode
+	storePtr(node, 16, batch.first) // BatchNext
 	batch.first = node
 	batch.counter++
 
-	// Adaptive flush threshold to prevent exhaustion.
-	if batch.counter >= h.threshold.Load() {
-		hyalineRetireFlush(h, batch, freeFn)
+	threshold := h.threshold.Load()
+	if threshold == 0 {
+		threshold = 1
+	}
+	if batch.counter >= threshold {
+		_ = hyalineRetireFlush(h, batch, freeFn)
 	}
 }
 
-// hyalineRetireFlush distributes the accumulated batch across all k slots.
+// hyalineActiveSnapshot returns the slots active at each slot's observation
+// point. A caller entering after its slot was observed empty cannot reference
+// nodes already retired into batch, so omitting that later caller is safe.
+func hyalineActiveSnapshot(h *hyalineHeader) uint64 {
+	var active uint64
+	for i := range h.slots {
+		if hyalineRefs(h.slots[i].head.Load()) != 0 {
+			active |= uint64(1) << i
+		}
+	}
+	return active
+}
+
+// hyalineRetireFlush publishes a batch according to Figure 7. It returns false
+// without changing the batch when an undersized forced batch lacks one list
+// node for every slot active in its snapshot. Normal batches contain k+1 nodes
+// and therefore always publish.
+//
 //go:nocheckptr
-func hyalineRetireFlush(h *hyalineHeader, batch *hyalineBatch, freeFn func(batchHead unsafe.Pointer)) {
+func hyalineRetireFlush(h *hyalineHeader, batch *hyalineBatch, freeFn func(batchHead unsafe.Pointer)) bool {
 	if batch.counter == 0 {
-		return
+		return true
 	}
 
-	// Decouple batch.first from batch.last's traversal pointer.
-	// Store batch.first in offset 32 so freeFn can traverse the batch.
-	storePtr(batch.last, 32, batch.first)
+	active := hyalineActiveSnapshot(h)
+	if uint64(bits.OnesCount64(active)) > batch.counter {
+		return false
+	}
 
-	var adjs int64
+	// freeFn traverses BatchNext from this pointer after NRef reaches zero.
+	storePtr(batch.last, 32, batch.first)
+	*(*uint64)(unsafe.Add(batch.last, 24)) = 0
+
 	curr := batch.first
+	var emptyAdjustment uint64
+	hasEmpty := false
+	var freeList hyalineFreeList
 
 	for i := 0; i < hyalineK; i++ {
-		slot := &h.slots[i]
+		if active&(uint64(1)<<i) == 0 {
+			hasEmpty = true
+			emptyAdjustment += hyalineAdjustment
+			continue
+		}
 
+		slot := &h.slots[i]
 		for {
 			old := slot.head.Load()
-			if old&0x1 == 0 {
+			refs := hyalineRefs(old)
+			if refs == 0 {
+				hasEmpty = true
+				emptyAdjustment += hyalineAdjustment
 				break
 			}
 
-			newVal := uint64(uintptr(curr)) | 0x1
-			// Write the old chain head as the node's next pointer.
-			*(*uint64)(curr) = old &^ 0x1 // offset 0: next
-
-			if slot.head.CompareAndSwap(old, newVal) {
-				adjs++
-				curr = ptrAt(curr, 16) // offset 16: batch_next
-				if curr == nil {
-					goto adjust
+			prev := hyalinePtr(old)
+			storePtr(curr, 0, unsafe.Pointer(uintptr(prev)))
+			if slot.head.CompareAndSwap(old, hyalineHead(refs, uint64(uintptr(curr)))) {
+				if prev != 0 {
+					hyalineAdjust(unsafe.Pointer(uintptr(prev)), hyalineAdjustment+refs, &freeList)
 				}
+				curr = ptrAt(curr, 16)
 				break
 			}
 		}
 	}
 
-adjust:
-	refsPtr := (*int64)(unsafe.Add(batch.last, 24))
-	newRefs := atomic.AddInt64(refsPtr, adjs)
-
-	if newRefs == 0 {
-		freeFn(batch.last)
+	if hasEmpty {
+		hyalineAdjust(batch.first, emptyAdjustment, &freeList)
 	}
-
 	hyalineBatchInit(batch)
+	freeList.free(freeFn)
+	return true
 }

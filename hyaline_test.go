@@ -36,21 +36,37 @@ func testFreeFn(freed *[]uint64) func(unsafe.Pointer) {
 	}
 }
 
+func testHyalineEnter(tb testing.TB, h *hyalineHeader, slot int) HyalineHandle {
+	tb.Helper()
+	handle, err := hyalineEnter(h, slot)
+	if err != nil {
+		tb.Fatalf("hyaline enter: %v", err)
+	}
+	return handle
+}
+
+func testHyalineLeave(tb testing.TB, h *hyalineHeader, handle HyalineHandle, fn func(unsafe.Pointer)) {
+	tb.Helper()
+	if err := hyalineLeave(h, handle, fn); err != nil {
+		tb.Fatalf("hyaline leave: %v", err)
+	}
+}
+
 func TestHyalineEnterLeave(t *testing.T) {
 	var h hyalineHeader
 	hyalineHeaderInit(&h)
 
 	// Enter slot 0.
-	hyalineEnter(&h, 0)
+	handle := testHyalineEnter(t, &h, 0)
 
 	// Verify slot 0 is occupied.
-	if v := h.slots[0].head.Load(); v != 0x1 {
-		t.Fatalf("after enter: slot[0] = %#x, want 0x1", v)
+	if v := h.slots[0].head.Load(); v != hyalineHead(1, 0) {
+		t.Fatalf("after enter: slot[0] = %#x, want refs=1 ptr=0", v)
 	}
 
 	// Leave slot 0 — no nodes queued, should be clean.
 	var freed []uint64
-	hyalineLeave(&h, 0, testFreeFn(&freed))
+	testHyalineLeave(t, &h, handle, testFreeFn(&freed))
 
 	// Verify slot 0 is cleared.
 	if v := h.slots[0].head.Load(); v != 0 {
@@ -67,29 +83,32 @@ func TestHyalineEnterLeaveDifferentSlots(t *testing.T) {
 	hyalineHeaderInit(&h)
 
 	// Enter multiple slots.
-	hyalineEnter(&h, 0)
-	hyalineEnter(&h, 5)
-	hyalineEnter(&h, 10)
+	h0 := testHyalineEnter(t, &h, 0)
+	h5 := testHyalineEnter(t, &h, 5)
+	h10 := testHyalineEnter(t, &h, 10)
 
-	if v := h.slots[0].head.Load(); v != 0x1 {
-		t.Fatalf("slot[0] = %#x, want 0x1", v)
+	if v := h.slots[0].head.Load(); v != hyalineHead(1, 0) {
+		t.Fatalf("slot[0] = %#x, want refs=1 ptr=0", v)
 	}
-	if v := h.slots[5].head.Load(); v != 0x1 {
-		t.Fatalf("slot[5] = %#x, want 0x1", v)
+	if v := h.slots[5].head.Load(); v != hyalineHead(1, 0) {
+		t.Fatalf("slot[5] = %#x, want refs=1 ptr=0", v)
 	}
-	if v := h.slots[10].head.Load(); v != 0x1 {
-		t.Fatalf("slot[10] = %#x, want 0x1", v)
+	if v := h.slots[10].head.Load(); v != hyalineHead(1, 0) {
+		t.Fatalf("slot[10] = %#x, want refs=1 ptr=0", v)
 	}
 
 	// Leave all slots.
-	for _, idx := range []int{0, 5, 10} {
+	for _, item := range []struct {
+		idx    int
+		handle HyalineHandle
+	}{{0, h0}, {5, h5}, {10, h10}} {
 		var freed []uint64
-		hyalineLeave(&h, idx, testFreeFn(&freed))
+		testHyalineLeave(t, &h, item.handle, testFreeFn(&freed))
 		if len(freed) != 0 {
-			t.Fatalf("slot[%d]: expected 0 freed, got %d", idx, len(freed))
+			t.Fatalf("slot[%d]: expected 0 freed, got %d", item.idx, len(freed))
 		}
-		if v := h.slots[idx].head.Load(); v != 0 {
-			t.Fatalf("slot[%d] after leave = %#x, want 0", idx, v)
+		if v := h.slots[item.idx].head.Load(); v != 0 {
+			t.Fatalf("slot[%d] after leave = %#x, want 0", item.idx, v)
 		}
 	}
 }
@@ -100,22 +119,26 @@ func TestHyalineSharedSlotEnterLeave(t *testing.T) {
 	hyalineHeaderInit(&h)
 
 	// Simulate two goroutines entering the same slot.
-	hyalineEnter(&h, 0)
-	hyalineEnter(&h, 0) // second goroutine — just re-stores 0x1
+	h0 := testHyalineEnter(t, &h, 0)
+	h1 := testHyalineEnter(t, &h, 0)
 
-	if v := h.slots[0].head.Load(); v != 0x1 {
-		t.Fatalf("slot[0] = %#x, want 0x1", v)
+	if v := h.slots[0].head.Load(); v != hyalineHead(2, 0) {
+		t.Fatalf("slot[0] = %#x, want refs=2 ptr=0", v)
 	}
 
 	// First goroutine leaves — drains any nodes, clears slot.
 	var freed []uint64
-	hyalineLeave(&h, 0, testFreeFn(&freed))
+	testHyalineLeave(t, &h, h0, testFreeFn(&freed))
 	if len(freed) != 0 {
 		t.Fatalf("first leave: expected 0 freed, got %d", len(freed))
 	}
 
-	// Second goroutine leaves — slot is already 0, should be a no-op.
-	hyalineLeave(&h, 0, testFreeFn(&freed))
+	if refs := hyalineRefs(h.slots[0].head.Load()); refs != 1 {
+		t.Fatalf("after first leave: refs=%d, want 1", refs)
+	}
+
+	// Second goroutine leaves — the shared slot now becomes empty.
+	testHyalineLeave(t, &h, h1, testFreeFn(&freed))
 	if len(freed) != 0 {
 		t.Fatalf("second leave: expected 0 freed, got %d", len(freed))
 	}
@@ -164,9 +187,11 @@ func TestHyalineRetireWithOccupiedSlots(t *testing.T) {
 	base := testBase(t, (hyalineK+10)*testSlotSize)
 
 	// Enter slots 0, 1, 2.
-	hyalineEnter(&h, 0)
-	hyalineEnter(&h, 1)
-	hyalineEnter(&h, 2)
+	handles := []HyalineHandle{
+		testHyalineEnter(t, &h, 0),
+		testHyalineEnter(t, &h, 1),
+		testHyalineEnter(t, &h, 2),
+	}
 
 	// Create and flush a batch.
 	var batch hyalineBatch
@@ -188,8 +213,8 @@ func TestHyalineRetireWithOccupiedSlots(t *testing.T) {
 	}
 
 	// After all occupied slots leave, batch should be freed.
-	for i := range 3 {
-		hyalineLeave(&h, i, fn)
+	for _, handle := range handles {
+		testHyalineLeave(t, &h, handle, fn)
 	}
 
 	if len(freed) != 1 {
@@ -204,8 +229,8 @@ func TestHyalineStaggeredLeave(t *testing.T) {
 	hyalineHeaderInit(&h)
 	base := testBase(t, (hyalineK+10)*testSlotSize)
 
-	hyalineEnter(&h, 0)
-	hyalineEnter(&h, 1)
+	h0 := testHyalineEnter(t, &h, 0)
+	h1 := testHyalineEnter(t, &h, 1)
 
 	var batch hyalineBatch
 	hyalineBatchInit(&batch)
@@ -226,13 +251,13 @@ func TestHyalineStaggeredLeave(t *testing.T) {
 	}
 
 	// Slot 0 leaves.
-	hyalineLeave(&h, 0, fn)
+	testHyalineLeave(t, &h, h0, fn)
 	if len(freed) != 0 {
 		t.Fatalf("after slot 0 leave: expected 0 freed, got %d", len(freed))
 	}
 
 	// Slot 1 leaves — now batch should be freed.
-	hyalineLeave(&h, 1, fn)
+	testHyalineLeave(t, &h, h1, fn)
 	if len(freed) != 1 {
 		t.Fatalf("after slot 1 leave: expected 1 freed batch head, got %d (batch refs may be nonzero)", len(freed))
 	}
@@ -255,11 +280,17 @@ func TestHyalineConcurrentEnterLeave(t *testing.T) {
 		go func(slotIdx int) {
 			defer wg.Done()
 			for range iters {
-				hyalineEnter(&h, slotIdx)
+				handle, err := hyalineEnter(&h, slotIdx)
+				if err != nil {
+					errCount.Add(1)
+					continue
+				}
 				// Simulate work: read some memory.
 				_ = *(*byte)(unsafe.Add(base, uintptr(slotIdx)*testSlotSize))
 				var freed []uint64
-				hyalineLeave(&h, slotIdx, testFreeFn(&freed))
+				if err := hyalineLeave(&h, handle, testFreeFn(&freed)); err != nil {
+					errCount.Add(1)
+				}
 				// No batches are retired, so nothing should be freed.
 				if len(freed) != 0 {
 					errCount.Add(1)
@@ -313,19 +344,19 @@ func TestHyalineZeroHeapAllocs(t *testing.T) {
 	fn := testFreeFn(&freed)
 
 	// Warm up: fill and flush once to allocate the freed slice.
-	hyalineEnter(&h, 0)
+	handle := testHyalineEnter(t, &h, 0)
 	for i := range 65 {
 		hyalineRetire(&h, &batch, testNode(base, i), fn)
 	}
-	hyalineLeave(&h, 0, fn)
+	testHyalineLeave(t, &h, handle, fn)
 	freed = freed[:0]
 	batch.counter = 0
 	batch.first = nil
 
 	result := testing.Benchmark(func(b *testing.B) {
 		for b.Loop() {
-			hyalineEnter(&h, 0)
-			hyalineLeave(&h, 0, fn)
+			handle := testHyalineEnter(b, &h, 0)
+			testHyalineLeave(b, &h, handle, fn)
 		}
 	})
 

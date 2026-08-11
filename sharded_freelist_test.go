@@ -246,6 +246,79 @@ func TestNewShardedFreeListPowerOfTwoRounding(t *testing.T) {
 	}
 }
 
+func TestNewShardedFreeListUsesNormalizedSlotGeometry(t *testing.T) {
+	cfg := DefaultFreeListConfig()
+	cfg.PoolSize = 4096
+	cfg.SlabSize = 4096
+	cfg.SlabCount = 1
+	cfg.SlotSize = 33
+
+	sfl, err := NewShardedFreeList(cfg, 1, 1)
+	if err != nil {
+		t.Fatalf("NewShardedFreeList: %v", err)
+	}
+	defer sfl.Free()
+
+	if sfl.cfg.SlotSize != 48 || sfl.cfg.SlotSize != sfl.global.cfg.SlotSize {
+		t.Fatalf("slot geometry wrapper=%d global=%d, want both 48", sfl.cfg.SlotSize, sfl.global.cfg.SlotSize)
+	}
+	slot, err := sfl.Allocate()
+	if err != nil {
+		t.Fatalf("Allocate: %v", err)
+	}
+	if len(slot) != 48 {
+		t.Fatalf("allocated slot len = %d, want 48", len(slot))
+	}
+	if err := sfl.Retire(slot); err != nil {
+		t.Fatalf("Retire normalized slot: %v", err)
+	}
+}
+
+func TestShardedFreeListFreshCacheOverflowReturnsSlot(t *testing.T) {
+	cfg := DefaultFreeListConfig()
+	cfg.PoolSize = 4096
+	cfg.SlabSize = 4096
+	cfg.SlabCount = 1
+	cfg.SlotSize = 64
+	cfg.Prealloc = true
+
+	sfl, err := NewShardedFreeList(cfg, 64, 1)
+	if err != nil {
+		t.Fatalf("NewShardedFreeList: %v", err)
+	}
+	defer sfl.Free()
+
+	var cached [batchSize][]byte
+	count, err := sfl.global.BatchAllocate(cached[:])
+	if err != nil || count != batchSize {
+		t.Fatalf("cache prefill BatchAllocate = (%d, %v), want (%d, nil)", count, err, batchSize)
+	}
+	for i := range count {
+		ptr := unsafe.Pointer(unsafe.SliceData(cached[i]))
+		if !sfl.shards[0].fresh.push(ptr) {
+			t.Fatalf("fresh prefill push %d failed", i)
+		}
+	}
+
+	var overflow [1][]byte
+	count, err = sfl.global.BatchAllocate(overflow[:])
+	if err != nil || count != 1 {
+		t.Fatalf("overflow BatchAllocate = (%d, %v), want (1, nil)", count, err)
+	}
+	sfl.cacheFresh(&sfl.shards[0], overflow[0], 0)
+	if got := sfl.global.Stats().Allocated; got != batchSize*cfg.SlotSize {
+		t.Fatalf("allocated bytes after overflow return = %d, want %d", got, batchSize*cfg.SlotSize)
+	}
+
+	recovered, err := sfl.global.Allocate()
+	if err != nil {
+		t.Fatalf("global Allocate did not recover overflow slot: %v", err)
+	}
+	if unsafe.SliceData(recovered) != unsafe.SliceData(overflow[0]) {
+		t.Fatalf("recovered overflow slot = %p, want %p", unsafe.SliceData(recovered), unsafe.SliceData(overflow[0]))
+	}
+}
+
 func TestNewShardedFreeListErrorPropagation(t *testing.T) {
 	// SlabSize < SlotSize causes NewFreeList to fail.
 	cfg := FreeListConfig{
@@ -392,8 +465,8 @@ func TestShardedFreeListForceReclamation(t *testing.T) {
 	}
 
 	// Enter/Leave to drain Hyaline and reclaim slots.
-	sfl.HyalineEnter(0)
-	sfl.HyalineLeave(0)
+	handle := mustSFLHyalineEnter(t, sfl, 0)
+	mustSFLHyalineLeave(t, sfl, handle)
 
 	// After Hyaline reclamation, we should be able to allocate again.
 	_, err = sfl.Allocate()
@@ -559,13 +632,13 @@ func TestShardedFreeListHyalineEnterLeave(t *testing.T) {
 	}
 	defer sfl.Free()
 
-	// Enter and Leave on the same shard should not panic.
-	sfl.HyalineEnter(0)
-	sfl.HyalineLeave(0)
+	// Enter and Leave on the same shard should succeed.
+	h0 := mustSFLHyalineEnter(t, sfl, 0)
+	mustSFLHyalineLeave(t, sfl, h0)
 
 	// Multiple enters/leaves.
-	sfl.HyalineEnter(1)
-	sfl.HyalineEnter(2)
-	sfl.HyalineLeave(1)
-	sfl.HyalineLeave(2)
+	h1 := mustSFLHyalineEnter(t, sfl, 1)
+	h2 := mustSFLHyalineEnter(t, sfl, 2)
+	mustSFLHyalineLeave(t, sfl, h1)
+	mustSFLHyalineLeave(t, sfl, h2)
 }

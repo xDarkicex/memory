@@ -87,11 +87,11 @@ func TestStressBounce(t *testing.T) {
 	t.Logf("StressBounce: workers=%d duration=%v shards=128", workers, dur)
 
 	var (
-		ops       atomic.Int64
-		errs      atomic.Int64
-		corrupts  atomic.Int64
-		done      atomic.Bool
-		start     = time.Now()
+		ops      atomic.Int64
+		errs     atomic.Int64
+		corrupts atomic.Int64
+		done     atomic.Bool
+		start    = time.Now()
 	)
 
 	var wg sync.WaitGroup
@@ -162,11 +162,13 @@ func TestStressHyalineReclamation(t *testing.T) {
 	t.Logf("StressHyalineReclamation: producers=%d readers=%d duration=%v", producers, readers, dur)
 
 	var (
-		pOps     atomic.Int64
-		rOps     atomic.Int64
-		errs     atomic.Int64
-		done     atomic.Bool
-		start    = time.Now()
+		pOps         atomic.Int64
+		rOps         atomic.Int64
+		allocErrs    atomic.Int64
+		retireErrs   atomic.Int64
+		protocolErrs atomic.Int64
+		done         atomic.Bool
+		start        = time.Now()
 		// Pool of "live" slots that readers may access.
 		livePtrs []unsafe.Pointer
 		liveMu   sync.Mutex
@@ -193,11 +195,20 @@ func TestStressHyalineReclamation(t *testing.T) {
 			for !done.Load() {
 				shardIdx := gid & 63 // deterministic slot for enter/leave
 
-				sfl.HyalineEnter(shardIdx)
+				handle, enterErr := sfl.HyalineEnter(shardIdx)
+				if enterErr != nil {
+					protocolErrs.Add(1)
+					continue
+				}
 				slot, err := sfl.Allocate()
 				if err != nil {
-					sfl.HyalineLeave(shardIdx)
-					errs.Add(1)
+					if leaveErr := sfl.HyalineLeave(handle); leaveErr != nil {
+						protocolErrs.Add(1)
+					}
+					if allocErrs.Add(1) == 1 {
+						t.Logf("first allocation error: %v stats=%+v threshold=%d active=%#x",
+							err, sfl.Stats(), sfl.hyHeader.threshold.Load(), hyalineActiveSnapshot(&sfl.hyHeader))
+					}
 					seq++
 					continue
 				}
@@ -226,9 +237,11 @@ func TestStressHyalineReclamation(t *testing.T) {
 				liveMu.Unlock()
 
 				if err := sfl.Retire(unsafe.Slice((*byte)(ptr), int(sfl.cfg.SlotSize))); err != nil {
-					errs.Add(1)
+					retireErrs.Add(1)
 				}
-				sfl.HyalineLeave(shardIdx)
+				if err := sfl.HyalineLeave(handle); err != nil {
+					protocolErrs.Add(1)
+				}
 				seq++
 				pOps.Add(1)
 			}
@@ -243,7 +256,11 @@ func TestStressHyalineReclamation(t *testing.T) {
 			for !done.Load() {
 				shardIdx := (gid + producers) & 63
 
-				sfl.HyalineEnter(shardIdx)
+				handle, enterErr := sfl.HyalineEnter(shardIdx)
+				if enterErr != nil {
+					protocolErrs.Add(1)
+					continue
+				}
 
 				liveMu.Lock()
 				snapshot := make([]unsafe.Pointer, len(livePtrs))
@@ -254,7 +271,9 @@ func TestStressHyalineReclamation(t *testing.T) {
 					_ = *(*uint64)(ptr) // touch the memory
 				}
 
-				sfl.HyalineLeave(shardIdx)
+				if err := sfl.HyalineLeave(handle); err != nil {
+					protocolErrs.Add(1)
+				}
 				rOps.Add(1)
 				runtime.Gosched()
 			}
@@ -266,13 +285,29 @@ func TestStressHyalineReclamation(t *testing.T) {
 	wg.Wait()
 	elapsed := time.Since(start)
 
-	t.Logf("producer_ops=%d reader_ops=%d (total=%.0f/s) errors=%d",
+	t.Logf("producer_ops=%d reader_ops=%d (total=%.0f/s) alloc_errors=%d retire_errors=%d protocol_errors=%d",
 		pOps.Load(), rOps.Load(),
 		float64(pOps.Load()+rOps.Load())/elapsed.Seconds(),
-		errs.Load())
+		allocErrs.Load(), retireErrs.Load(), protocolErrs.Load())
 
-	if errs.Load() > 0 {
-		t.Fatalf("errors=%d (should be 0)", errs.Load())
+	if total := retireErrs.Load() + protocolErrs.Load(); total > 0 {
+		t.Fatalf("correctness errors=%d (retire=%d protocol=%d; should be 0)",
+			total, retireErrs.Load(), protocolErrs.Load())
+	}
+
+	// Basic Hyaline is intentionally non-robust: a descheduled handle can
+	// temporarily retain enough memory for a bounded pool to apply allocation
+	// backpressure. The correctness property is eventual complete reclamation
+	// after quiescence, not zero transient ErrFreelistExhausted responses under
+	// arbitrary scheduling. With all workers stopped, every retired slot must
+	// now be recoverable; only the original live set remains allocated.
+	sfl.forceReclamation()
+	wantRecoverable := int(sfl.cfg.PoolSize/sfl.cfg.SlotSize) - len(livePtrs)
+	for i := 0; i < wantRecoverable; i++ {
+		if _, err := sfl.Allocate(); err != nil {
+			t.Fatalf("post-quiescence recovery stopped at %d/%d slots after %d transient allocation errors: %v",
+				i, wantRecoverable, allocErrs.Load(), err)
+		}
 	}
 }
 
@@ -312,13 +347,13 @@ func TestStressExhaustion(t *testing.T) {
 	// We need to enter before retiring so reclamation is deferred.
 	const batchSize = 256
 	shardIdx := 0
-	sfl.HyalineEnter(shardIdx)
+	handle := mustSFLHyalineEnter(t, sfl, shardIdx)
 	for i := 0; i < batchSize; i++ {
 		if err := sfl.Retire(held[i]); err != nil {
 			t.Fatalf("retire slot %d: %v", i, err)
 		}
 	}
-	sfl.HyalineLeave(shardIdx)
+	mustSFLHyalineLeave(t, sfl, handle)
 
 	// After leave drains and reclaims, slots should be back in the global free list.
 	recovered := 0
@@ -395,11 +430,15 @@ func TestStressConcurrentRetire(t *testing.T) {
 			seq := 0
 			shardIdx := gid & 127
 			for !done.Load() {
-				sfl.HyalineEnter(shardIdx)
+				handle, enterErr := sfl.HyalineEnter(shardIdx)
+				if enterErr != nil {
+					errs.Add(1)
+					continue
+				}
 
 				slot, err := sfl.Allocate()
 				if err != nil {
-					sfl.HyalineLeave(shardIdx)
+					_ = sfl.HyalineLeave(handle)
 					errs.Add(1)
 					seq++
 					continue
@@ -416,7 +455,9 @@ func TestStressConcurrentRetire(t *testing.T) {
 					errs.Add(1)
 				}
 
-				sfl.HyalineLeave(shardIdx)
+				if err := sfl.HyalineLeave(handle); err != nil {
+					errs.Add(1)
+				}
 				seq++
 				ops.Add(1)
 			}
@@ -477,12 +518,12 @@ func TestStressMixedWorkload(t *testing.T) {
 		bouncers, retirers, readers, dur)
 
 	var (
-		bOps    atomic.Int64
-		rOps    atomic.Int64
-		rdOps   atomic.Int64
-		errs    atomic.Int64
-		done    atomic.Bool
-		start   = time.Now()
+		bOps  atomic.Int64
+		rOps  atomic.Int64
+		rdOps atomic.Int64
+		errs  atomic.Int64
+		done  atomic.Bool
+		start = time.Now()
 	)
 
 	// Shared pool of pointers for readers to touch.
@@ -541,10 +582,14 @@ func TestStressMixedWorkload(t *testing.T) {
 			seq := 0
 			shardIdx := gid & 127
 			for !done.Load() {
-				sfl.HyalineEnter(shardIdx)
+				handle, enterErr := sfl.HyalineEnter(shardIdx)
+				if enterErr != nil {
+					errs.Add(1)
+					continue
+				}
 				slot, err := sfl.Allocate()
 				if err != nil {
-					sfl.HyalineLeave(shardIdx)
+					_ = sfl.HyalineLeave(handle)
 					errs.Add(1)
 					seq++
 					continue
@@ -561,7 +606,9 @@ func TestStressMixedWorkload(t *testing.T) {
 				if err := sfl.Retire(slot); err != nil {
 					errs.Add(1)
 				}
-				sfl.HyalineLeave(shardIdx)
+				if err := sfl.HyalineLeave(handle); err != nil {
+					errs.Add(1)
+				}
 				seq++
 				rOps.Add(1)
 			}
@@ -575,7 +622,11 @@ func TestStressMixedWorkload(t *testing.T) {
 			defer wg.Done()
 			shardIdx := (gid + bouncers + retirers) & 127
 			for !done.Load() {
-				sfl.HyalineEnter(shardIdx)
+				handle, enterErr := sfl.HyalineEnter(shardIdx)
+				if enterErr != nil {
+					errs.Add(1)
+					continue
+				}
 				sharedMu.RLock()
 				for _, ptr := range sharedPtrs {
 					if ptr != nil {
@@ -583,7 +634,9 @@ func TestStressMixedWorkload(t *testing.T) {
 					}
 				}
 				sharedMu.RUnlock()
-				sfl.HyalineLeave(shardIdx)
+				if err := sfl.HyalineLeave(handle); err != nil {
+					errs.Add(1)
+				}
 				rdOps.Add(1)
 				runtime.Gosched()
 			}
@@ -631,8 +684,8 @@ func TestStressDoubleFree(t *testing.T) {
 	defer sfl.Free()
 
 	// The double-free test must be single-goroutine.
-	// If concurrent, another goroutine could Allocate the slot immediately 
-	// after the first Deallocate and before the second Deallocate, leading 
+	// If concurrent, another goroutine could Allocate the slot immediately
+	// after the first Deallocate and before the second Deallocate, leading
 	// to memory corruption when the second Deallocate clobbers the active pointer.
 	workers := 1
 	t.Logf("StressDoubleFree: workers=%d", workers)
@@ -732,9 +785,16 @@ func TestStressStatsConsistency(t *testing.T) {
 					sfl.Deallocate(slot)
 				} else {
 					shardIdx := gid & 63
-					sfl.HyalineEnter(shardIdx)
+					handle, enterErr := sfl.HyalineEnter(shardIdx)
+					if enterErr != nil {
+						_ = sfl.Deallocate(slot)
+						badStats.Add(1)
+						continue
+					}
 					sfl.Retire(slot)
-					sfl.HyalineLeave(shardIdx)
+					if err := sfl.HyalineLeave(handle); err != nil {
+						badStats.Add(1)
+					}
 				}
 			}
 		}(g)
@@ -778,11 +838,11 @@ func TestStressHammer(t *testing.T) {
 		workers, dur, sfl.cfg.PoolSize/(1024*1024))
 
 	var (
-		ops    atomic.Int64
-		errs   atomic.Int64
+		ops     atomic.Int64
+		errs    atomic.Int64
 		corrupt atomic.Int64
-		done   atomic.Bool
-		start  = time.Now()
+		done    atomic.Bool
+		start   = time.Now()
 	)
 
 	// Shared pointer arena for reader goroutines.
@@ -844,11 +904,21 @@ func TestStressHammer(t *testing.T) {
 						continue
 					}
 					writeSlot(slot, slotMagic(gid, seq))
-					sfl.HyalineEnter(shardIdx)
+					handle, enterErr := sfl.HyalineEnter(shardIdx)
+					if enterErr != nil {
+						errs.Add(1)
+						continue
+					}
 					sfl.Retire(slot)
-					sfl.HyalineLeave(shardIdx)
+					if err := sfl.HyalineLeave(handle); err != nil {
+						errs.Add(1)
+					}
 				case 2: // Reader: enter/touch/leave
-					sfl.HyalineEnter(shardIdx)
+					handle, enterErr := sfl.HyalineEnter(shardIdx)
+					if enterErr != nil {
+						errs.Add(1)
+						continue
+					}
 					arenaMu.RLock()
 					for j := 0; j < 16; j++ {
 						idx := (gid + j) & (len(arena) - 1)
@@ -857,7 +927,9 @@ func TestStressHammer(t *testing.T) {
 						}
 					}
 					arenaMu.RUnlock()
-					sfl.HyalineLeave(shardIdx)
+					if err := sfl.HyalineLeave(handle); err != nil {
+						errs.Add(1)
+					}
 				case 3: // Publisher: alloc/write/publish/dealloc
 					slot, err := sfl.Allocate()
 					if err != nil {
@@ -893,7 +965,7 @@ func TestStressHammer(t *testing.T) {
 	time.Sleep(dur)
 	done.Store(true)
 	wg.Wait()
-		reporterWg.Wait()
+	reporterWg.Wait()
 	elapsed := time.Since(start)
 
 	t.Logf("hammer finished: ops=%d (%.0f/s) errors=%d corruptions=%d elapsed=%v",
@@ -906,7 +978,7 @@ func TestStressHammer(t *testing.T) {
 
 	// Final integrity: verify all arena slots still have their data (no silent
 	// corruption from Hyaline reclamation).
-	sfl.HyalineEnter(0)
+	handle := mustSFLHyalineEnter(t, sfl, 0)
 	arenaMu.RLock()
 	for i, ptr := range arena {
 		if ptr != nil {
@@ -915,7 +987,7 @@ func TestStressHammer(t *testing.T) {
 		_ = i
 	}
 	arenaMu.RUnlock()
-	sfl.HyalineLeave(0)
+	mustSFLHyalineLeave(t, sfl, handle)
 
 	// Post-hammer: verify pool is still operational.
 	recovered := 0

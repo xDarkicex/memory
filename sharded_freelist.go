@@ -5,9 +5,9 @@
 // routes to the current goroutine's shard, keeping slots on the local CPU.
 // The global FreeList provides batch refills and slab management.
 //
-// Safe memory reclamation uses Hyaline (PLDI 2021) instead of hazard pointers.
-// The hot path (enter) is a single atomic store with no fence or CAS.
-// Reference counting happens only during reclamation, not during object access.
+// Safe memory reclamation uses shared-slot Hyaline (PLDI 2021). Enter returns
+// an opaque handle containing the retirement-list snapshot for this protection
+// interval; Leave must consume that exact handle.
 
 package memory
 
@@ -38,6 +38,10 @@ type shard struct {
 	batchMu  sync.Mutex   // Protects batch; uncontended under procpin (P-bound sharding)
 }
 
+// A ShardedFreeList slot carries Hyaline's five 8-byte intrusive fields plus
+// the four-byte allocator/shard ownership word at offset 40.
+const shardedFreeListMetadataSize = 44
+
 // NewShardedFreeList creates a sharded allocator with numShards shards.
 // If numShards <= 0, defaults to 64 (over-provisioned to reduce hash collisions
 // across GOMAXPROCS cores without requiring procpin).
@@ -52,6 +56,14 @@ func NewShardedFreeList(cfg FreeListConfig, align uint64, numShards int) (*Shard
 		}
 		numShards = n
 	}
+	if cfg.SlotSize < shardedFreeListMetadataSize {
+		cfg.SlotSize = shardedFreeListMetadataSize
+	}
+	// NRef is updated with 64-bit atomics at offset 24 in every slot, so both
+	// the mmap base and every slot stride must preserve 8-byte alignment.
+	if align == 1 || align == 2 || align == 4 {
+		align = 8
+	}
 
 	global, err := NewFreeList(cfg, align)
 	if err != nil {
@@ -61,7 +73,9 @@ func NewShardedFreeList(cfg FreeListConfig, align uint64, numShards int) (*Shard
 	shards := make([]shard, numShards)
 
 	sfl := &ShardedFreeList{
-		cfg:       cfg,
+		// NewFreeList normalizes and aligns SlotSize. The wrapper must use the
+		// same geometry for returned slice lengths and slab-index arithmetic.
+		cfg:       global.cfg,
 		global:    global,
 		shards:    shards,
 		numShards: numShards,
@@ -84,12 +98,38 @@ func (sfl *ShardedFreeList) activateSlot(ptr unsafe.Pointer) {
 	sfl.global.slotGeneration(si).Store(1)
 }
 
-// setHomeShard writes the shard index into offset 40 without disturbing structIdx.
+// setHomeShard updates the shard index on a slot that already carries its
+// ShardedFreeList ownership word at offset 40.
 //
 //go:nocheckptr
 func setHomeShard(ptr unsafe.Pointer, shardIdx uint8) {
 	meta := *(*uint32)(unsafe.Add(ptr, 40))
 	*(*uint32)(unsafe.Add(ptr, 40)) = packSlotMeta(unpackStructIdx(meta), shardIdx)
+}
+
+// setFreshHomeShard initializes offset 40 for a slot obtained directly from
+// the global FreeList. Its authoritative structIdx is still at offset 24;
+// offset 40 may contain arbitrary payload from a previous allocation.
+//
+//go:nocheckptr
+func setFreshHomeShard(ptr unsafe.Pointer, shardIdx uint8) {
+	globalMeta := *(*uint32)(unsafe.Add(ptr, 24))
+	*(*uint32)(unsafe.Add(ptr, 40)) = packSlotMeta(unpackStructIdx(globalMeta), shardIdx)
+}
+
+// cacheFresh transfers one BatchAllocate-owned slot to a shard cache. A
+// concurrent refill can fill the bounded cache between the caller's refill
+// and this push. In that case ownership must go back to the global FreeList;
+// dropping the failed push would permanently lose an allocated slot.
+func (sfl *ShardedFreeList) cacheFresh(sh *shard, slot []byte, shardIdx int) {
+	ptr := unsafe.Pointer(unsafe.SliceData(slot))
+	setFreshHomeShard(ptr, uint8(shardIdx))
+	if sh.fresh.push(ptr) {
+		return
+	}
+	if err := sfl.global.Deallocate(slot); err != nil {
+		panic("memory: failed to return fresh-cache overflow to global freelist: " + err.Error())
+	}
 }
 
 // hyalineFreeFn pushes all nodes in a freed Hyaline batch back to the global
@@ -109,18 +149,18 @@ func (sfl *ShardedFreeList) hyalineFreeFn(batchHead unsafe.Pointer) {
 	}
 }
 
-// HyalineEnter marks a Hyaline vector slot as occupied. The hot path is a
-// single atomic store — no CAS, no fence. Call before reading a slot that
-// may be concurrently retired. The slotIdx should be the shard index.
-func (sfl *ShardedFreeList) HyalineEnter(slotIdx int) {
-	hyalineEnter(&sfl.hyHeader, slotIdx&(hyalineK-1))
+// HyalineEnter starts a protection interval and returns its opaque handle.
+// The preferred slot is normally the caller's shard index. Shared slots are
+// safe; if that slot's checked 16-bit reference count is full, Enter probes the
+// remaining slots and returns ErrHyalineSaturated only if all are full.
+func (sfl *ShardedFreeList) HyalineEnter(preferredSlot int) (HyalineHandle, error) {
+	return hyalineEnter(&sfl.hyHeader, preferredSlot)
 }
 
-// HyalineLeave clears the occupied flag and drains any queued retired nodes.
-// Batches whose reference counts reach zero are pushed back to the global
-// FreeList. Call after retiring slots accessed under HyalineEnter.
-func (sfl *ShardedFreeList) HyalineLeave(slotIdx int) {
-	hyalineLeave(&sfl.hyHeader, slotIdx&(hyalineK-1), sfl.hyalineFreeFn)
+// HyalineLeave ends the protection interval represented by handle. Every
+// successful HyalineEnter must have exactly one matching HyalineLeave.
+func (sfl *ShardedFreeList) HyalineLeave(handle HyalineHandle) error {
+	return hyalineLeave(&sfl.hyHeader, handle, sfl.hyalineFreeFn)
 }
 
 // Allocate returns a fixed-size slot from the sharded allocator.
@@ -171,9 +211,10 @@ func (sfl *ShardedFreeList) Allocate() ([]byte, error) {
 				// Pool exhaustion: memory is stranded in per-shard Hyaline batches.
 				// Step 1: Force-flush all partial batches into Hyaline slot chains.
 				sfl.forceReclamation()
-				// Step 2: Drain all 64 Hyaline slots inline — extract node chains,
-				// decrement batch ref counts, and free batches synchronously.
-				hyalineDrainAll(&sfl.hyHeader, sfl.hyalineFreeFn)
+				// Published batches are acknowledged only by the callers whose
+				// Enter intervals overlap them. Draining a live slot on behalf of
+				// those callers would be a use-after-free, so there is deliberately
+				// no out-of-band "drain all" operation.
 				count2, err2 = sfl.global.BatchAllocate(slots[:])
 				if count2 > 0 {
 					count = count2
@@ -194,13 +235,11 @@ func (sfl *ShardedFreeList) Allocate() ([]byte, error) {
 
 		homeSh := &sfl.shards[startShardIdx]
 		for i := 1; i < count; i++ {
-			ptr := unsafe.Pointer(unsafe.SliceData(slots[i]))
-			setHomeShard(ptr, uint8(startShardIdx))
-			homeSh.fresh.push(ptr)
+			sfl.cacheFresh(homeSh, slots[i], startShardIdx)
 		}
 
 		ptr := unsafe.Pointer(unsafe.SliceData(slots[0]))
-		setHomeShard(ptr, uint8(startShardIdx))
+		setFreshHomeShard(ptr, uint8(startShardIdx))
 		return unsafe.Slice((*byte)(ptr), int(slotSize)), nil
 	}
 
@@ -369,22 +408,46 @@ func (sfl *ShardedFreeList) Stats() FreeListStats {
 	return sfl.global.Stats()
 }
 
-// forceReclamation iterates through all shards, locks their batch mutexes,
-// and force-flushes any partial batches to recover stranded nodes during
-// pool exhaustion.
+// forceReclamation consolidates every unpublished per-shard partial batch.
+// Full k+1-node batches are always publishable. The one possible remainder is
+// published only if it has enough representative nodes for the active-slot
+// snapshot; otherwise it is left intact on shard 0 for a later retirement or
+// force pass. Holding all batch locks makes the intrusive relinking atomic with
+// respect to Retire and gives a single global remainder smaller than k+1.
 func (sfl *ShardedFreeList) forceReclamation() {
-	for i := 0; i < sfl.numShards; i++ {
-		sh := &sfl.shards[i]
-		sh.batchMu.Lock()
-		if sh.batch.counter > 0 {
-			hyalineRetireFlush(&sfl.hyHeader, &sh.batch, sfl.hyalineFreeFn)
+	func() {
+		for i := range sfl.shards {
+			sfl.shards[i].batchMu.Lock()
 		}
-		sh.batchMu.Unlock()
-	}
+		defer func() {
+			for i := len(sfl.shards) - 1; i >= 0; i-- {
+				sfl.shards[i].batchMu.Unlock()
+			}
+		}()
 
-	// Micro-optimization: Yield the processor to allow active readers a chance
-	// to call hyalineLeave, drain the slot chains, and free the memory before
-	// the allocator retries BatchAllocate.
+		var combined hyalineBatch
+		for i := range sfl.shards {
+			hyalineBatchAppend(&combined, &sfl.shards[i].batch)
+		}
+
+		for combined.counter >= hyalineBatchThreshold {
+			batch := hyalineBatchTake(&combined, hyalineBatchThreshold)
+			hyalineBatchBind(&batch)
+			if !hyalineRetireFlush(&sfl.hyHeader, &batch, sfl.hyalineFreeFn) {
+				panic("memory: full Hyaline batch was not publishable")
+			}
+		}
+
+		if combined.counter > 0 {
+			hyalineBatchBind(&combined)
+			if !hyalineRetireFlush(&sfl.hyHeader, &combined, sfl.hyalineFreeFn) {
+				sfl.shards[0].batch = combined
+			}
+		}
+	}()
+
+	// Yield only after releasing the batch locks so retiring goroutines can
+	// publish new work while active readers complete their intervals.
 	for i := 0; i < 4; i++ {
 		runtime.Gosched()
 	}

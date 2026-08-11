@@ -5,6 +5,22 @@ import (
 	"testing"
 )
 
+func mustSFLHyalineEnter(tb testing.TB, sfl *ShardedFreeList, slot int) HyalineHandle {
+	tb.Helper()
+	handle, err := sfl.HyalineEnter(slot)
+	if err != nil {
+		tb.Fatalf("HyalineEnter: %v", err)
+	}
+	return handle
+}
+
+func mustSFLHyalineLeave(tb testing.TB, sfl *ShardedFreeList, handle HyalineHandle) {
+	tb.Helper()
+	if err := sfl.HyalineLeave(handle); err != nil {
+		tb.Fatalf("HyalineLeave: %v", err)
+	}
+}
+
 func TestHyalineSMREnterLeave(t *testing.T) {
 	cfg := DefaultFreeListConfig()
 	cfg.PoolSize = 64 * 1024 * 1024
@@ -23,14 +39,15 @@ func TestHyalineSMREnterLeave(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Enter multiple shards — always succeeds (store, not CAS).
+	// Enter multiple shared slots and retain each interval's list snapshot.
+	var handles []HyalineHandle
 	for i := 0; i < sfl.numShards*2; i++ {
-		sfl.HyalineEnter(i % sfl.numShards)
+		handles = append(handles, mustSFLHyalineEnter(t, sfl, i%sfl.numShards))
 	}
 
 	// Leave all.
-	for i := 0; i < sfl.numShards*2; i++ {
-		sfl.HyalineLeave(i % sfl.numShards)
+	for _, handle := range handles {
+		mustSFLHyalineLeave(t, sfl, handle)
 	}
 
 	sfl.Deallocate(slot)
@@ -73,8 +90,8 @@ func TestHyalineSMRRetireReclaim(t *testing.T) {
 	// reclamation, we need Enter→Leave cycles. Allocate triggers this
 	// indirectly via batch refill from the global FreeList, where reclaimed
 	// slots land.
-	sfl.HyalineEnter(0)
-	sfl.HyalineLeave(0)
+	handle := mustSFLHyalineEnter(t, sfl, 0)
+	mustSFLHyalineLeave(t, sfl, handle)
 
 	// Should be able to allocate (reclaimed slots are back in global FreeList).
 	slot, err := sfl.Allocate()
@@ -102,7 +119,7 @@ func TestHyalineSMRProtectedSlotSurvivesReclamation(t *testing.T) {
 
 	// Enter a slot before retiring — the retired nodes should stay queued
 	// until we leave.
-	sfl.HyalineEnter(0)
+	handle := mustSFLHyalineEnter(t, sfl, 0)
 
 	// Allocate and retire enough nodes to flush a batch (threshold=65).
 	var slots [][]byte
@@ -122,7 +139,7 @@ func TestHyalineSMRProtectedSlotSurvivesReclamation(t *testing.T) {
 
 	// Slots are retired but not yet reclaimed — slot 0 is still occupied.
 	// Leave slot 0 to trigger reclamation.
-	sfl.HyalineLeave(0)
+	mustSFLHyalineLeave(t, sfl, handle)
 
 	// Now we should be able to allocate (reclaimed slots are back).
 	slot, err := sfl.Allocate()
@@ -194,9 +211,16 @@ func TestHyalineSMRConcurrentEnterLeaveRetire(t *testing.T) {
 			for i := 0; i < opsPerGoroutine; i++ {
 				slot := slots[base+i]
 
-				sfl.HyalineEnter(shardIdx)
+				handle, err := sfl.HyalineEnter(shardIdx)
+				if err != nil {
+					errCh <- err
+					return
+				}
 				_ = slot[0]
-				sfl.HyalineLeave(shardIdx)
+				if err := sfl.HyalineLeave(handle); err != nil {
+					errCh <- err
+					return
+				}
 
 				if err := sfl.Retire(slot); err != nil {
 					errCh <- err
