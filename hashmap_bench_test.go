@@ -1,31 +1,38 @@
 package memory
 
 import (
-	"runtime"
 	"math/rand"
+	"runtime"
 	"sync"
 	"testing"
 )
 
-// BenchmarkHashMap_PutGet_Concurrent rigorously tests the MESI 128-byte alignment
-// under heavy multi-threaded contention (Apple Silicon / AVX-512 targeted).
+// BenchmarkHashMap_PutGet_Concurrent mixes inserts and misses during growth.
 func BenchmarkHashMap_PutGet_Concurrent(b *testing.B) {
 	cfg := HashMapConfig{
-		Capacity:  1000, // Small capacity forces aggressive concurrent resizing!
+		Capacity:  1000, // Start small to exercise cooperative migration.
 		Alignment: 128,
 	}
 	m, err := NewHashMap(cfg)
 	if err != nil {
 		b.Fatalf("Failed to initialize HashMap: %v", err)
 	}
+	b.Cleanup(func() { _ = m.Free() })
+	b.ReportAllocs()
 
+	arena, err := NewArena(4096, 8)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer arena.Free()
+	val, err := arena.Alloc(8)
+	if err != nil {
+		b.Fatal(err)
+	}
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
 		// Thread-local pseudo-random sequence for extreme throughput testing
 		rng := rand.Uint64()
-		arena, _ := NewArena(4096, 8)
-		defer arena.Free()
-		val, _ := arena.Alloc(8)
 
 		for pb.Next() {
 			rng ^= rng >> 12
@@ -52,6 +59,8 @@ func BenchmarkHashMap_Put_Sequential(b *testing.B) {
 	if err != nil {
 		b.Fatalf("Failed to initialize HashMap: %v", err)
 	}
+	b.Cleanup(func() { _ = m.Free() })
+	b.ReportAllocs()
 
 	arena, _ := NewArena(4096, 8)
 	defer arena.Free()
@@ -76,6 +85,8 @@ func BenchmarkHashMap_Get_Sequential(b *testing.B) {
 	if err != nil {
 		b.Fatalf("Failed to initialize HashMap: %v", err)
 	}
+	b.Cleanup(func() { _ = m.Free() })
+	b.ReportAllocs()
 
 	arena, _ := NewArena(4096, 8)
 	defer arena.Free()
@@ -110,4 +121,40 @@ func BenchmarkHashMap_SyncMap_Comparison(b *testing.B) {
 			}
 		}
 	})
+}
+
+// BenchmarkHashMapResident keeps the working set fixed and excludes mmap
+// faults and growth. Strided keys model aligned offsets and object IDs.
+func BenchmarkHashMapResident(b *testing.B) {
+	const count = 1 << 16
+	for _, stride := range []uint64{1, 64} {
+		name := "dense"
+		if stride == 64 {
+			name = "aligned"
+		}
+		b.Run(name, func(b *testing.B) {
+			m, err := NewHashMap(HashMapConfig{Capacity: count * 2})
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer m.Free()
+			for i := uint64(0); i < count; i++ {
+				m.Put(i*stride, nil)
+			}
+			b.Run("Get", func(b *testing.B) {
+				b.ReportAllocs()
+				for i := 0; i < b.N; i++ {
+					if _, ok := m.Get((uint64(i) & (count - 1)) * stride); !ok {
+						b.Fatal("missing key")
+					}
+				}
+			})
+			b.Run("Update", func(b *testing.B) {
+				b.ReportAllocs()
+				for i := 0; i < b.N; i++ {
+					m.Put((uint64(i)&(count-1))*stride, nil)
+				}
+			})
+		})
+	}
 }

@@ -1,144 +1,98 @@
 package memory
 
-import (
-	"unsafe"
-)
+import "runtime"
 
-// helpMigrate implements Dr. Cliff Click's cooperative migration state machine.
-// Any mutator that encounters an active resize (s.next != nil) actively jumps
-// in to migrate its target bucket concurrently using wait-free CAS.
-//
-//go:nosplit
-func (h *HashMap) helpMigrate(s *mapState, bucketIdx uint64) {
-	if s.next == nil {
-		return
-	}
-	b := (*Bucket)(unsafe.Pointer(uintptr(s.base) + uintptr(bucketIdx*128)))
-	for {
-		meta := b.Metadata.Load()
-		if meta&bucketMigratedBit != 0 {
-			return
-		}
-
-		O, _, F, _, migrating := extractMasks(meta)
-		if !migrating {
-			newMeta := meta | bucketMigratingBit
-			if !b.Metadata.CompareAndSwap(meta, newMeta) {
-				continue
-			}
-			meta = newMeta
-		}
-		// If fully forwarded, we are done with this bucket.
-		if F == O {
-			newMeta := (meta | bucketMigratedBit) &^ bucketMigratingBit
-			if b.Metadata.CompareAndSwap(meta, newMeta) {
-				rem := s.bucketsRemaining.Add(^uint64(0)) // decrement
-				if rem == 0 {
-					// We finished migrating the entire map! Promote next to current.
-					next := s.next
-					// A one-node mmap retirement cannot acknowledge every active
-					// Hyaline reader. Preserve this generation until explicit Free.
-					next.retired.CompareAndSwap(nil, s)
-					h.state.CompareAndSwap(s, next)
-				}
-				return
-			}
-			Spin()
-			continue
-		}
-		// Find a slot to forward (O=1, F=0)
-		mask := O &^ F
-		if mask == 0 {
-			continue // Should not be reached because F != O
-		}
-
-		idx := firstMatch(mask)
-		k := b.Keys[idx].Load()
-		v := b.Vals[idx].Load()
-		// Wait-free insert into the new generation
-		// s.next has double capacity, load factor < 0.5, so 32-hop bound is mathematically guaranteed to succeed.
-		if err := h.putInner(s.next, k, unsafe.Pointer(v)); err != nil {
-			Spin()
-			continue
-		}
-		// Mark this slot as forwarded in the old generation
-		for {
-			curr := b.Metadata.Load()
-			if curr&bucketMigratedBit != 0 {
-				return
-			}
-			newMeta := curr | (1 << (14 + idx)) // Set F bit
-			if b.Metadata.CompareAndSwap(curr, newMeta) {
-				break
-			}
-			Spin()
-		}
-	}
-}
-
-// triggerResize is invoked by the PID controller when the load factor threshold is breached.
-func (h *HashMap) triggerResize() error {
-	s := h.state.Load()
-	if s.next != nil {
-		return nil // Already migrating
-	}
-	capacity := s.size * 7 * 2
-	if capacity < 8 {
-		capacity = 8
-	}
-	capacity--
-	capacity |= capacity >> 1
-	capacity |= capacity >> 2
-	capacity |= capacity >> 4
-	capacity |= capacity >> 8
-	capacity |= capacity >> 16
-	capacity |= capacity >> 32
-	capacity++
-	bucketCount := (capacity + 6) / 7
-	bucketCount--
-	bucketCount |= bucketCount >> 1
-	bucketCount |= bucketCount >> 2
-	bucketCount |= bucketCount >> 4
-	bucketCount |= bucketCount >> 8
-	bucketCount |= bucketCount >> 16
-	bucketCount |= bucketCount >> 32
-	bucketCount++
-	allocSize := bucketCount*128 + 128
-	addr, err := mmapRawAnonymous(allocSize)
-	if err != nil {
-		return err
-	}
-	nextState := &mapState{
-		base:     unsafe.Pointer(addr + 128),
-		size:     bucketCount,
-		mmapSize: allocSize,
-	}
-
-	// Copy current state and set next pointer
-	newState := &mapState{
-		base:     s.base,
-		size:     s.size,
-		mmapSize: s.mmapSize,
-		next:     nextState,
-	}
-	newState.retired.Store(s.retired.Load())
-	newState.bucketsRemaining.Store(s.size)
-	// Activate migration phase
-	if !h.state.CompareAndSwap(s, newState) {
-		_ = munmapRaw(addr, allocSize)
-	}
-	return nil
-}
-
-// helpMigrateAll scans all buckets in the map and helps migrate them.
+// A cursor gives each source bucket exactly one owner. Freeze under the
+// same reservation as writers, then release before copying. Readers can
+// continue to use the frozen bucket until the successor is published.
 func (h *HashMap) helpMigrateAll(s *mapState) {
 	if s.next == nil {
 		return
 	}
-	for i := uint64(0); i < s.size; i++ {
-		if s.bucketsRemaining.Load() == 0 {
+	// Claim contiguous groups to amortize shared counter updates.
+	const batch = 16
+	for {
+		if s.migrateCursor.Load() >= s.size {
 			return
 		}
-		h.helpMigrate(s, i)
+		start := s.migrateCursor.Add(batch) - batch
+		if start >= s.size {
+			return
+		}
+		end := min(start+batch, s.size)
+		for i := start; i < end; i++ {
+			b := s.bucket(i)
+			seq := b.seq.Load()
+			for !b.reserve(seq) {
+				runtime.Gosched()
+				seq = b.seq.Load()
+			}
+			meta := b.Metadata.Load()
+			b.Metadata.Store(meta | bucketMigratingBit)
+			b.seq.Store(seq + 2)
+			for mask := uint8(meta & 127); mask != 0; mask &= mask - 1 {
+				slot := firstMatch(mask)
+				s.next.copyEntry(b.Keys[slot].Load(), b.Vals[slot].Load())
+			}
+		}
+		if s.bucketsRemaining.Add(start-end) == 0 {
+			h.state.CompareAndSwap(s, s.next)
+			return
+		}
 	}
+}
+
+// The successor is private until every copier has finished. Copiers only
+// inspect metadata, so they can claim distinct slots before filling them.
+func (s *mapState) copyEntry(key uint64, val uintptr) {
+	hash := hashKey(key)
+	for i := uint64(0); ; i++ {
+		b := s.bucket(hash + i)
+		for {
+			meta := b.Metadata.Load()
+			empty := emptyMask(meta)
+			if empty == 0 {
+				break
+			}
+			idx := firstMatch(empty)
+			if b.Metadata.CompareAndSwap(meta, insertedMeta(meta, idx, mapFingerprint(hash))) {
+				b.Keys[idx].Store(key)
+				b.Vals[idx].Store(val)
+				// Concurrent migration can reorder clusters. Preserve reachability
+				// even if a copied key lands beyond the ordinary growth threshold.
+				if i >= maxProbeBuckets {
+					for old := s.probeLimit.Load(); old <= i; old = s.probeLimit.Load() {
+						if s.probeLimit.CompareAndSwap(old, i+1) {
+							break
+						}
+					}
+				}
+				return
+			}
+		}
+	}
+}
+
+func (h *HashMap) triggerResize() error { return h.resizeFrom(h.state.Load()) }
+
+func (h *HashMap) resizeFrom(s *mapState) error {
+	if s.next != nil {
+		return nil
+	}
+	region, err := newMapRegion(s.size * 2)
+	if err != nil {
+		return err
+	}
+	next := &region.current
+	next.retired.Store(s)
+	migrating := &region.migration
+	migrating.base = s.base
+	migrating.size = s.size
+	migrating.probeLimit.Store(s.probeLimit.Load())
+	migrating.next = next
+	migrating.bucketsRemaining.Store(s.size)
+	if !h.state.CompareAndSwap(s, migrating) {
+		return munmapRaw(uintptr(next.base)-128, next.mmapSize)
+	}
+	return nil
 }

@@ -20,34 +20,50 @@ type mapState struct {
 	size             uint64
 	mmapSize         uint64
 	bucketsRemaining atomic.Uint64
+	migrateCursor    atomic.Uint64
 	next             *mapState
 	retired          atomic.Pointer[mapState]
+	probeLimit       atomic.Uint64
 }
 
-const (
-	bucketMigratingBit = uint64(1) << 28
-	// The hopscotch mask is currently unused; reserve its first bit to mark a
-	// bucket whose migration has already decremented bucketsRemaining.
-	bucketMigratedBit = uint64(1) << 7
-)
+const bucketMigratingBit = uint64(1) << 28
 
-// HashMap is a cybernetic, zero-allocation, wait-free concurrent map backed by
-// mmap'd off-heap memory. The entire bucket array lives outside the Go heap — the
-// GC never scans it. The map uses CAS-based publishing with cooperative migration
-// (Dr. Cliff Click's wait-free hash map design). Superseded mmap generations are
-// retained until Free: a single mmap is not a valid Hyaline batch, so eagerly
-// retiring it cannot protect every concurrent reader.
-//
-// All values stored in the map must be off-heap pointers (Arena, FreeList, Pool,
-// or ShardedFreeList allocations). Go heap pointers stored in the map are invisible
-// to the GC and will be collected. The race detector's checkptr instrumentation
-// catches Go heap pointers at test time.
+// Both descriptors live in the 128-byte mmap prefix. All pointers in
+// these descriptors must point into other live mappings, never the Go heap.
+type mapPrefix struct {
+	current   mapState
+	migration mapState
+}
+
+var _ [128 - unsafe.Sizeof(mapPrefix{})]byte
+
+func newMapRegion(count uint64) (*mapPrefix, error) {
+	if count == 0 || count > uint64(^uintptr(0))/128-1 {
+		return nil, errors.New("hashmap capacity overflow")
+	}
+	size := count*128 + 128
+	addr, err := mmapRawAnonymous(size)
+	if err != nil {
+		return nil, err
+	}
+	region := (*mapPrefix)(unsafe.Pointer(addr))
+	region.current.base = unsafe.Add(unsafe.Pointer(region), 128)
+	region.current.size = count
+	region.current.mmapSize = size
+	region.current.probeLimit.Store(min(count, maxProbeBuckets))
+	return region, nil
+}
+
+// HashMap stores buckets and generation descriptors outside the Go heap.
+// Writers reserve the home bucket and readers validate a sequence number.
+// Superseded mappings remain readable until Free. Values must be off-heap
+// pointers whose lifetime covers all readers, including concurrent Range calls.
 type HashMap struct {
 	cfg   HashMapConfig
 	state atomic.Pointer[mapState]
 }
 
-// NewHashMap creates a new lock-free map mapped directly to physical RAM.
+// NewHashMap creates a map with mmap-backed buckets.
 func NewHashMap(cfg HashMapConfig) (*HashMap, error) {
 	if cfg.Alignment == 0 {
 		cfg.Alignment = 128 // Default to Apple Silicon / AVX-512 optimal alignment
@@ -56,52 +72,16 @@ func NewHashMap(cfg HashMapConfig) (*HashMap, error) {
 		return nil, errors.New("Alignment must be a power of 2")
 	}
 
-	capacity := cfg.Capacity
-	if capacity < 8 {
-		capacity = 8
+	capacity := nextPow2(max(cfg.Capacity, 8))
+	if capacity == 0 {
+		return nil, errors.New("hashmap capacity overflow")
 	}
-	// Round up to nearest power of 2 for fast modulo
-	capacity--
-	capacity |= capacity >> 1
-	capacity |= capacity >> 2
-	capacity |= capacity >> 4
-	capacity |= capacity >> 8
-	capacity |= capacity >> 16
-	capacity |= capacity >> 32
-	capacity++
-
-	// 7 slots per bucket, so bucket count is Capacity / 7
-	bucketCount := (capacity + 6) / 7
-
-	// Force bucket count to be a power of 2 for fast & (size - 1)
-	bucketCount--
-	bucketCount |= bucketCount >> 1
-	bucketCount |= bucketCount >> 2
-	bucketCount |= bucketCount >> 4
-	bucketCount |= bucketCount >> 8
-	bucketCount |= bucketCount >> 16
-	bucketCount |= bucketCount >> 32
-	bucketCount++
-
-	// 128 bytes per bucket plus a 128-byte prefix so the bucket base remains
-	// 128-byte aligned. The prefix is retained for stable mapping layout.
-	allocSize := bucketCount*128 + 128
-
-	addr, err := mmapRawAnonymous(allocSize)
+	region, err := newMapRegion(nextPow2((capacity + 6) / 7))
 	if err != nil {
 		return nil, err
 	}
-
-	h := &HashMap{
-		cfg: cfg,
-	}
-
-	h.state.Store(&mapState{
-		base:     unsafe.Pointer(addr + 128),
-		size:     bucketCount,
-		mmapSize: allocSize,
-	})
-
+	h := &HashMap{cfg: cfg}
+	h.state.Store(&region.current)
 	return h, nil
 }
 
@@ -113,18 +93,17 @@ func (h *HashMap) Free() error {
 	}
 	state := h.state.Swap(nil)
 	var firstErr error
-	// A quiescent caller can destroy a map while migration is installed but
-	// before promotion. That successor is not part of the retired chain yet.
+	// An unpublished successor already links to the old generation.
 	if state != nil && state.next != nil {
-		if err := munmapRaw(uintptr(state.next.base)-128, state.next.mmapSize); err != nil {
-			firstErr = err
-		}
+		state = state.next
 	}
 	for state != nil {
+		// The descriptor itself disappears with the mapping.
+		older := state.retired.Load()
 		if err := munmapRaw(uintptr(state.base)-128, state.mmapSize); err != nil && firstErr == nil {
 			firstErr = err
 		}
-		state = state.retired.Load()
+		state = older
 	}
 	return firstErr
 }
@@ -135,7 +114,7 @@ type Bucket struct {
 	Metadata atomic.Uint64
 	Keys     [7]atomic.Uint64
 	Vals     [7]atomic.Uintptr
-	_        uint64 // Padding to exactly 128 bytes
+	seq      atomic.Uint64 // Even when stable, odd while reserved.
 }
 
 // ErrNeedsResize is an internal signal that a bucket is full and a resize is needed.

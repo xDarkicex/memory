@@ -52,7 +52,7 @@ go get github.com/xDarkicex/memory
 | `Arena` | Variable-size (CAS bump pointer) | `Reset()` (rewind) or `Free()` (destroy) | Lock-free multi-producer | Frame scratch, per-request temp data |
 | `FreeList` | Fixed-size (Treiber stack) | Per-object `Deallocate()` | Lock-free | Fixed-size object pools, per-vector allocations |
 | `ShardedFreeList` | Fixed-size (sharded + Hyaline SMR) | Per-object `Deallocate()` or `Retire()` | Lock-free, sharded by goroutine | High-concurrency fixed-size pools, vector DBs |
-| `HashMap` | Flat array (128B buckets) | Tombstone-based | Lock-free, cooperative migration | High-concurrency lookups, RAG indices, zero-GC maps |
+| `HashMap` | Flat array (128B buckets) | Tombstone-based | Versioned buckets, cooperative migration | High-concurrency lookups, RAG indices, zero-GC maps |
 | `IDMap` | String/byte IDs (128B buckets) | Tombstone-based | CAS publication, cooperative migration | External IDs, document registries, zero-GC key storage |
 
 ## Quickstart
@@ -107,8 +107,13 @@ fl.BatchAllocate(dst [][]byte)      // batch-refill, amortizes CAS
 
 Values must be off-heap pointers (Arena, FreeList, Pool, or ShardedFreeList
 allocations). The GC never scans the mmap'd bucket array — Go heap pointers
-stored in the map are invisible to the collector and will be freed. The race
-detector's checkptr instrumentation catches this at test time.
+stored in the map do not keep their targets alive. Keep values alive until
+all readers have finished, including concurrent callbacks.
+
+Writers sharing a home bucket serialize. Readers retry if the bucket changes
+during a lookup. Growth keeps earlier mappings readable until `Free`, which
+requires all map operations to have finished. A failed mapping during growth
+panics because the insertion APIs have no error return.
 
 ```go
 hm, err := memory.NewHashMap(memory.HashMapConfig{
@@ -117,6 +122,8 @@ hm, err := memory.NewHashMap(memory.HashMapConfig{
 if err != nil {
     panic(err)
 }
+
+defer hm.Free()
 
 // Allocate off-heap values — the map does not keep Go heap pointers alive.
 arena, _ := memory.NewArena(4096, 8)

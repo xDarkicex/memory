@@ -1,517 +1,263 @@
 package memory
 
 import (
+	"math/bits"
+	"runtime"
 	"unsafe"
 )
 
 const maxProbeBuckets = uint64(32)
 
-// hashKey mixes the uint64 key to produce a high-entropy 64-bit hash.
+// Use the high bits of the Fibonacci hash for bucket selection. Reversing
+// keeps the power-of-two mask and lets aligned keys spread
+// across the table even when their low bits are identical.
 func hashKey(k uint64) uint64 {
-	return k * 0x9e3779b97f4a7c15
+	h := k * 0x9e3779b97f4a7c15
+	return bits.Reverse64(h)
 }
 
-func bucketIndex(s *mapState, hash uint64) uint64 {
-	return hash & (s.size - 1)
+// Keep fingerprints away from the low product bits shared by aligned keys.
+func mapFingerprint(hash uint64) uint8 { return uint8(hash >> 40) }
+
+func (s *mapState) bucket(i uint64) *Bucket {
+	return (*Bucket)(unsafe.Add(s.base, (i&(s.size-1))*128))
 }
 
-func loadBucketMeta(b *Bucket) uint64 {
-	return *(*uint64)(unsafe.Pointer(&b.Metadata))
+// An odd sequence reserves the bucket. A reader accepts a pair only if
+// both loads fall within the same even sequence, including after slot reuse.
+func (b *Bucket) reserve(seq uint64) bool {
+	return seq&1 == 0 && b.seq.CompareAndSwap(seq, seq+1)
 }
 
-func loadBucketKey(b *Bucket, idx uint32) uint64 {
-	return *(*uint64)(unsafe.Pointer(&b.Keys[idx]))
+// A tombstone can be reused, but only a never-used slot ends the search.
+func hasUnusedSlot(meta uint64) bool {
+	return (meta|meta>>21)&0x7f != 0x7f
 }
 
-func loadBucketVal(b *Bucket, idx uint32) uintptr {
-	return *(*uintptr)(unsafe.Pointer(&b.Vals[idx]))
+func insertedMeta(meta uint64, slot uint32, fp uint8) uint64 {
+	shift := 29 + slot*5
+	meta &^= (1 << (21 + slot)) | (0x1f << shift)
+	return meta | (1 << slot) | uint64(fp&31)<<shift
 }
 
-func storeBucketKey(b *Bucket, idx uint32, key uint64) {
-	*(*uint64)(unsafe.Pointer(&b.Keys[idx])) = key
-}
+type mapOp uint8
 
-func storeBucketVal(b *Bucket, idx uint32, val unsafe.Pointer) {
-	*(*uintptr)(unsafe.Pointer(&b.Vals[idx])) = uintptr(val)
-}
+const (
+	mapPut mapOp = iota
+	mapAbsent
+	mapDelete
+)
 
-// Put inserts a key and value into the map. val must be an off-heap pointer
-// (Arena, FreeList, Pool, or ShardedFreeList allocation). The map does not keep
-// Go heap pointers alive — the GC never scans the mmap'd bucket array.
-func (h *HashMap) Put(key uint64, val unsafe.Pointer) {
-	for {
-		s := h.state.Load()
-		if s.next != nil {
-			h.helpMigrateAll(s)
-			continue
-		}
+// Put stores an off-heap pointer. The caller owns the value's lifetime.
+// Put panics if growth cannot obtain a new mapping.
+func (h *HashMap) Put(key uint64, val unsafe.Pointer) { h.mutate(key, val, mapPut) }
 
-		if err := h.putInner(s, key, val); err == nil {
-			return
-		} else if err == ErrNeedsResize {
-			curr := h.state.Load()
-			if curr != s || curr.next != nil {
-				continue
-			}
-			_ = h.triggerResize()
-		}
-	}
-}
-
-// PutIfAbsent inserts key/value only when key is not already present.
-// It returns the existing value and false when the key already exists.
+// PutIfAbsent returns the existing or inserted value and whether this call inserted it.
+// PutIfAbsent panics if growth cannot obtain a new mapping.
 func (h *HashMap) PutIfAbsent(key uint64, val unsafe.Pointer) (unsafe.Pointer, bool) {
-	for {
+	return h.mutate(key, val, mapAbsent)
+}
+
+// Delete removes the entry without freeing its value.
+func (h *HashMap) Delete(key uint64) bool {
+	_, ok := h.mutate(key, nil, mapDelete)
+	return ok
+}
+
+type mutationStatus uint8
+
+const (
+	mutationDone mutationStatus = iota
+	mutationRetry
+	mutationGrow
+)
+
+func (h *HashMap) mutate(key uint64, val unsafe.Pointer, op mapOp) (unsafe.Pointer, bool) {
+	hash := hashKey(key)
+	for retries := 0; ; retries++ {
+		if retries&15 == 15 {
+			runtime.Gosched()
+		}
 		s := h.state.Load()
 		if s.next != nil {
 			h.helpMigrateAll(s)
 			continue
 		}
-
-		existing, inserted, err := h.putIfAbsentInner(s, key, val)
-		if err == nil {
-			return existing, inserted
+		home := s.bucket(hash)
+		seq := home.seq.Load()
+		if !home.reserve(seq) {
+			Spin()
+			continue
 		}
-		if err == ErrNeedsResize {
-			curr := h.state.Load()
-			if curr != s || curr.next != nil {
-				continue
+		v, ok, status := s.mutateReserved(home, hash, key, val, op)
+		home.seq.Store(seq + 2)
+		switch status {
+		case mutationDone:
+			return v, ok
+		case mutationGrow:
+			if h.state.Load() == s {
+				if err := h.resizeFrom(s); err != nil {
+					panic(err)
+				}
 			}
-			_ = h.triggerResize()
+		default:
+			Spin()
 		}
 	}
 }
 
-// putInner inserts into a specific generation state using linear probing.
-func (h *HashMap) putInner(s *mapState, key uint64, val unsafe.Pointer) error {
-	hash := hashKey(key)
-	h2 := uint8(hash >> 56)
-	startIdx := bucketIndex(s, hash)
-	probeLimit := s.size
-	if probeLimit > maxProbeBuckets {
-		probeLimit = maxProbeBuckets
+// Serialize equal keys at their home bucket, even when a delete creates
+// a nearer tombstone mid-probe. Never wait for another bucket while holding
+// the home reservation: validate its sequence once or restart the probe.
+func (s *mapState) mutateReserved(home *Bucket, hash, key uint64, val unsafe.Pointer, op mapOp) (unsafe.Pointer, bool, mutationStatus) {
+	// Slot zero is the common case for a well-sized map.
+	meta := home.Metadata.Load()
+	if meta&bucketMigratingBit != 0 {
+		return nil, false, mutationRetry
 	}
-
-	for i := uint64(0); i < probeLimit; i++ {
-		bucketIdx := (startIdx + i) & (s.size - 1)
-		b := (*Bucket)(unsafe.Pointer(uintptr(s.base) + uintptr(bucketIdx*128)))
-
-		for {
-			meta := b.Metadata.Load()
-			_, _, _, _, migrating := extractMasks(meta)
-
-			if migrating || meta&bucketMigratedBit != 0 {
-				return ErrNeedsResize // Outer loop will helpMigrate
-			}
-
-			// First, check if key already exists in this bucket to update it
-			match := matchMask(meta, h2)
-			for match != 0 {
-				idx := firstMatch(match)
-				if b.Keys[idx].Load() == key {
-					// Overwrite existing value
-					storeBucketVal(b, idx, val)
-					return nil
-				}
-				match &= match - 1
-			}
-
-			empty := emptyMask(meta)
-			if empty == 0 {
-				break // Bucket is full, go to next bucket (linear probe)
-			}
-
-			if meta&(uint64(0x7F)<<21) != 0 {
-				return h.putInnerTombstone(s, key, val, h2, startIdx, probeLimit)
-			}
-
-			idx := firstMatch(empty)
-
-			// Claim the slot: set O bit, clear P bit (tombstone) if it was set
-			newMeta := meta | (1 << idx)  // set O
-			newMeta &^= (1 << (21 + idx)) // clear P
-
-			// Set fingerprint
-			newMeta &^= (0x1F << (29 + idx*5))
-			newMeta |= (uint64(h2&0x1F) << (29 + idx*5))
-
-			if b.Metadata.CompareAndSwap(meta, newMeta) {
-				storeBucketKey(b, idx, key)
-				storeBucketVal(b, idx, val)
-				return nil
-			}
-			// CAS failed, retry this bucket
+	if meta&1 != 0 && home.Keys[0].Load() == key {
+		switch op {
+		case mapDelete:
+			home.Metadata.Store(meta&^1 | 1<<21)
+		case mapAbsent:
+			val = unsafe.Pointer(home.Vals[0].Load())
+		default:
+			home.Vals[0].Store(uintptr(val))
 		}
+		return val, op == mapDelete, mutationDone
 	}
-	return ErrNeedsResize
-}
-
-func (h *HashMap) putIfAbsentInner(s *mapState, key uint64, val unsafe.Pointer) (unsafe.Pointer, bool, error) {
-	hash := hashKey(key)
-	h2 := uint8(hash >> 56)
-	startIdx := bucketIndex(s, hash)
-	probeLimit := s.size
-	if probeLimit > maxProbeBuckets {
-		probeLimit = maxProbeBuckets
+	fp := mapFingerprint(hash)
+	if meta == 0 && op != mapDelete {
+		home.Keys[0].Store(key)
+		home.Vals[0].Store(uintptr(val))
+		home.Metadata.Store(insertedMeta(0, 0, fp))
+		return val, true, mutationDone
 	}
-
-	for i := uint64(0); i < probeLimit; i++ {
-		bucketIdx := (startIdx + i) & (s.size - 1)
-		b := (*Bucket)(unsafe.Pointer(uintptr(s.base) + uintptr(bucketIdx*128)))
-
-		for {
-			meta := loadBucketMeta(b)
-			_, _, _, _, migrating := extractMasks(meta)
-
-			if migrating || meta&bucketMigratedBit != 0 {
-				return nil, false, ErrNeedsResize
-			}
-
-			match := matchMask(meta, h2)
-			for match != 0 {
-				idx := firstMatch(match)
-				if b.Keys[idx].Load() == key {
-					return unsafe.Pointer(b.Vals[idx].Load()), false, nil
-				}
-				match &= match - 1
-			}
-
-			empty := emptyMask(meta)
-			if empty == 0 {
+	var target *Bucket
+	var version, metadata uint64
+	var slot uint32
+	found := false
+	for i, limit := uint64(0), s.probeLimit.Load(); i < limit; i++ {
+		b := s.bucket(hash + i)
+		seq := b.seq.Load()
+		meta := b.Metadata.Load()
+		if meta&bucketMigratingBit != 0 {
+			return nil, false, mutationRetry
+		}
+		for mask := matchMask(meta, fp); mask != 0; mask &= mask - 1 {
+			idx := firstMatch(mask)
+			if b.Keys[idx].Load() == key {
+				target, version, metadata, slot = b, seq, meta, idx
+				found = true
 				break
-			}
-
-			if meta&(uint64(0x7F)<<21) != 0 {
-				return h.putIfAbsentInnerTombstone(s, key, val, h2, startIdx, probeLimit)
-			}
-
-			idx := firstMatch(empty)
-			newMeta := meta | (1 << idx)
-			newMeta &^= (1 << (21 + idx))
-			newMeta &^= (0x1F << (29 + idx*5))
-			newMeta |= (uint64(h2&0x1F) << (29 + idx*5))
-
-			if b.Metadata.CompareAndSwap(meta, newMeta) {
-				storeBucketKey(b, idx, key)
-				storeBucketVal(b, idx, val)
-				return val, true, nil
 			}
 		}
-	}
-	return nil, false, ErrNeedsResize
-}
-
-func (h *HashMap) putIfAbsentInnerTombstone(s *mapState, key uint64, val unsafe.Pointer, h2 uint8, startIdx, probeLimit uint64) (unsafe.Pointer, bool, error) {
-	var tombBucket *Bucket
-	var tombIdx uint32
-
-	for i := uint64(0); i < probeLimit; i++ {
-		bucketIdx := (startIdx + i) & (s.size - 1)
-		b := (*Bucket)(unsafe.Pointer(uintptr(s.base) + uintptr(bucketIdx*128)))
-
-		for {
-			meta := b.Metadata.Load()
-			_, _, _, _, migrating := extractMasks(meta)
-
-			if migrating || meta&bucketMigratedBit != 0 {
-				return nil, false, ErrNeedsResize
-			}
-
-			match := matchMask(meta, h2)
-			for match != 0 {
-				idx := firstMatch(match)
-				if b.Keys[idx].Load() == key {
-					return unsafe.Pointer(b.Vals[idx].Load()), false, nil
-				}
-				match &= match - 1
-			}
-
-			empty := emptyMask(meta)
-			if empty == 0 {
-				break
-			}
-
-			P := uint8((meta >> 21) & 0x7F)
-			tombs := P & empty
-			if tombs != 0 && tombBucket == nil {
-				tombBucket = b
-				tombIdx = firstMatch(tombs)
-			}
-
-			trueEmpty := empty &^ P
-			if trueEmpty == 0 {
-				break
-			}
-
-			if tombBucket != nil {
-				reuseMeta := loadBucketMeta(tombBucket)
-				oBit := uint64(1) << tombIdx
-				pBit := uint64(1) << (21 + tombIdx)
-				if reuseMeta&oBit == 0 && reuseMeta&pBit != 0 && reuseMeta&bucketMigratingBit == 0 && reuseMeta&bucketMigratedBit == 0 {
-					newMeta := reuseMeta | oBit
-					newMeta &^= pBit
-					newMeta &^= (0x1F << (29 + tombIdx*5))
-					newMeta |= uint64(h2&0x1F) << (29 + tombIdx*5)
-					if tombBucket.Metadata.CompareAndSwap(reuseMeta, newMeta) {
-						storeBucketKey(tombBucket, tombIdx, key)
-						storeBucketVal(tombBucket, tombIdx, val)
-						return val, true, nil
-					}
-				}
-				tombBucket = nil
-				continue
-			}
-
-			idx := firstMatch(trueEmpty)
-			newMeta := meta | (1 << idx)
-			newMeta &^= (1 << (21 + idx))
-			newMeta &^= (0x1F << (29 + idx*5))
-			newMeta |= uint64(h2&0x1F) << (29 + idx*5)
-			if b.Metadata.CompareAndSwap(meta, newMeta) {
-				storeBucketKey(b, idx, key)
-				storeBucketVal(b, idx, val)
-				return val, true, nil
-			}
+		if found {
+			break
+		}
+		if i < maxProbeBuckets && target == nil && emptyMask(meta) != 0 {
+			target, version, metadata, slot = b, seq, meta, firstMatch(emptyMask(meta))
+		}
+		if hasUnusedSlot(meta) {
+			break
 		}
 	}
-	return nil, false, ErrNeedsResize
-}
-
-func (h *HashMap) putInnerTombstone(s *mapState, key uint64, val unsafe.Pointer, h2 uint8, startIdx, probeLimit uint64) error {
-	var tombBucket *Bucket
-	var tombIdx uint32
-
-	for i := uint64(0); i < probeLimit; i++ {
-		bucketIdx := (startIdx + i) & (s.size - 1)
-		b := (*Bucket)(unsafe.Pointer(uintptr(s.base) + uintptr(bucketIdx*128)))
-
-		for {
-			meta := b.Metadata.Load()
-			_, _, _, _, migrating := extractMasks(meta)
-
-			if migrating || meta&bucketMigratedBit != 0 {
-				return ErrNeedsResize
-			}
-
-			match := matchMask(meta, h2)
-			for match != 0 {
-				idx := firstMatch(match)
-				if b.Keys[idx].Load() == key {
-					storeBucketVal(b, idx, val)
-					return nil
-				}
-				match &= match - 1
-			}
-
-			empty := emptyMask(meta)
-			if empty == 0 {
-				break
-			}
-
-			P := uint8((meta >> 21) & 0x7F)
-			tombs := P & empty
-			if tombs != 0 && tombBucket == nil {
-				tombBucket = b
-				tombIdx = firstMatch(tombs)
-			}
-
-			trueEmpty := empty &^ P
-			if trueEmpty == 0 {
-				break
-			}
-
-			if tombBucket != nil {
-				reuseMeta := tombBucket.Metadata.Load()
-				oBit := uint64(1) << tombIdx
-				pBit := uint64(1) << (21 + tombIdx)
-				if reuseMeta&oBit == 0 && reuseMeta&pBit != 0 && reuseMeta&bucketMigratingBit == 0 && reuseMeta&bucketMigratedBit == 0 {
-					newMeta := reuseMeta | oBit
-					newMeta &^= pBit
-					newMeta &^= (0x1F << (29 + tombIdx*5))
-					newMeta |= uint64(h2&0x1F) << (29 + tombIdx*5)
-					if tombBucket.Metadata.CompareAndSwap(reuseMeta, newMeta) {
-						storeBucketKey(tombBucket, tombIdx, key)
-						storeBucketVal(tombBucket, tombIdx, val)
-						return nil
-					}
-				}
-				tombBucket = nil
-				continue
-			}
-
-			idx := firstMatch(trueEmpty)
-			newMeta := meta | (1 << idx)
-			newMeta &^= (1 << (21 + idx))
-			newMeta &^= (0x1F << (29 + idx*5))
-			newMeta |= uint64(h2&0x1F) << (29 + idx*5)
-			if b.Metadata.CompareAndSwap(meta, newMeta) {
-				storeBucketKey(b, idx, key)
-				storeBucketVal(b, idx, val)
-				return nil
-			}
-		}
+	if !found && op == mapDelete {
+		return nil, false, mutationDone
 	}
-	return ErrNeedsResize
+	if target == nil {
+		return nil, false, mutationGrow
+	}
+	if target != home && !target.reserve(version) {
+		return nil, false, mutationRetry
+	}
+	if found {
+		switch op {
+		case mapDelete:
+			target.Metadata.Store(metadata&^(1<<slot) | (1 << (21 + slot)))
+		case mapAbsent:
+			val = unsafe.Pointer(target.Vals[slot].Load())
+		default:
+			target.Vals[slot].Store(uintptr(val))
+		}
+	} else {
+		target.Keys[slot].Store(key)
+		target.Vals[slot].Store(uintptr(val))
+		target.Metadata.Store(insertedMeta(metadata, slot, fp))
+	}
+	if target != home {
+		target.seq.Store(version + 2)
+	}
+	return val, !found || op == mapDelete, mutationDone
 }
 
-// Get retrieves a value from the map. The returned pointer is the same off-heap
-// pointer that was passed to Put.
+// Get returns the pointer associated with key. The old generation remains
+// authoritative until migration finishes, and stays mapped until Free.
 func (h *HashMap) Get(key uint64) (unsafe.Pointer, bool) {
-	for {
-		s := h.state.Load()
-		if s.next != nil {
-			hash := hashKey(key)
-			h.helpMigrate(s, bucketIndex(s, hash))
-			if ptr, found := h.getInner(s.next, key); found {
-				return ptr, true
-			}
-			return h.getInner(s, key)
-		}
-		return h.getInner(s, key)
-	}
-}
-
-func (h *HashMap) getInner(s *mapState, key uint64) (unsafe.Pointer, bool) {
+	s := h.state.Load()
 	hash := hashKey(key)
-	h2 := uint8(hash >> 56)
-	startIdx := bucketIndex(s, hash)
-	probeLimit := s.size
-	if probeLimit > maxProbeBuckets {
-		probeLimit = maxProbeBuckets
-	}
-
-	for i := uint64(0); i < probeLimit; i++ {
-		bucketIdx := (startIdx + i) & (s.size - 1)
-		basePtr := s.base
-		b := (*Bucket)(unsafe.Pointer(uintptr(basePtr) + uintptr(bucketIdx*128)))
-
-		meta := loadBucketMeta(b)
-		match := matchMask(meta, h2)
-		for match != 0 {
-			idx := firstMatch(match)
-			if loadBucketKey(b, idx) == key {
-				val := loadBucketVal(b, idx)
-				return unsafe.Pointer(val), true
+	for i, limit := uint64(0), s.probeLimit.Load(); i < limit; i++ {
+		b := s.bucket(hash + i)
+		for {
+			seq := b.seq.Load()
+			meta := b.Metadata.Load()
+			if meta&1 != 0 && b.Keys[0].Load() == key {
+				v := b.Vals[0].Load()
+				if seq&1 == 0 && b.seq.Load() == seq {
+					return unsafe.Pointer(v), true
+				}
+				runtime.Gosched()
+				continue
 			}
-			match &= match - 1
-		}
-
-		// Stop probing if we hit a bucket that is not completely full.
-		// Wait, a slot might be empty but we must continue if there are tombstones.
-		// Actually, standard linear probing stops if it hits a completely unallocated slot.
-		// If emptyMask > 0, does it mean we stop?
-		// Only if it's truly empty and NOT a tombstone.
-		O := uint8(meta & 0x7F)
-		P := uint8((meta >> 21) & 0x7F)
-
-		// If there is any slot that is NEITHER occupied NOR a tombstone, we can stop probing.
-		// O | P gives slots that are either occupied or tombstones.
-		// If (O | P) != 0x7F, then there is at least one truly empty slot.
-		if (O | P) != 0x7F {
+			for mask := matchMask(meta, mapFingerprint(hash)) &^ 1; mask != 0; mask &= mask - 1 {
+				slot := firstMatch(mask)
+				if b.Keys[slot].Load() == key {
+					v := b.Vals[slot].Load()
+					if seq&1 == 0 && b.seq.Load() == seq {
+						return unsafe.Pointer(v), true
+					}
+					break
+				}
+			}
+			if seq&1 != 0 || b.seq.Load() != seq {
+				runtime.Gosched()
+				continue
+			}
+			if hasUnusedSlot(meta) {
+				return nil, false
+			}
 			break
 		}
 	}
 	return nil, false
 }
 
-// Delete removes a value from the map using tombstones. The caller is responsible
-// for freeing the off-heap value separately — Delete only removes the map entry.
-func (h *HashMap) Delete(key uint64) bool {
-	for {
-		s := h.state.Load()
-		if s.next != nil {
-			h.helpMigrateAll(s)
-			continue
-		}
-
-		deleted := h.deleteInner(s, key)
-		if !deleted && h.state.Load() != s {
-			continue
-		}
-		return deleted
-	}
-}
-
-func (h *HashMap) deleteInner(s *mapState, key uint64) bool {
-	hash := hashKey(key)
-	h2 := uint8(hash >> 56)
-	startIdx := bucketIndex(s, hash)
-	probeLimit := s.size
-	if probeLimit > maxProbeBuckets {
-		probeLimit = maxProbeBuckets
-	}
-
-	for i := uint64(0); i < probeLimit; i++ {
-		bucketIdx := (startIdx + i) & (s.size - 1)
-		b := (*Bucket)(unsafe.Pointer(uintptr(s.base) + uintptr(bucketIdx*128)))
-
-		for {
-			meta := b.Metadata.Load()
-			_, _, _, _, migrating := extractMasks(meta)
-
-			if migrating || meta&bucketMigratedBit != 0 {
-				return false
-			}
-
-			match := matchMask(meta, h2)
-			foundMatchInBucket := false
-			for match != 0 {
-				idx := firstMatch(match)
-				if b.Keys[idx].Load() == key {
-					foundMatchInBucket = true
-					// Clear O bit, set P bit (Tombstone)
-					newMeta := meta &^ (1 << idx) // clear O
-					newMeta |= (1 << (21 + idx))  // set P
-
-					if b.Metadata.CompareAndSwap(meta, newMeta) {
-						return true
-					}
-					break // CAS failed, retry this bucket
-				}
-				match &= match - 1
-			}
-
-			if foundMatchInBucket {
-				// We broke out of the match loop due to CAS failure, retry the same bucket
-				continue
-			}
-
-			// If we get here, the key is not in this bucket.
-			// Should we continue probing?
-			O := uint8(meta & 0x7F)
-			P := uint8((meta >> 21) & 0x7F)
-			if (O | P) != 0x7F {
-				return false // Hit a truly empty slot, key doesn't exist
-			}
-			break // Break inner loop to go to next bucket
-		}
-	}
-	return false
-}
-
-// Range calls fn for every entry in the map. Iteration stops if fn returns false.
-// Range does not snapshot — concurrent mutations during iteration may or may not
-// be visible, matching sync.Map.Range semantics.
-func (h *HashMap) Range(fn func(k uint64, v unsafe.Pointer) bool) {
+// Range visits a weakly consistent view. Callbacks run outside reservations.
+func (h *HashMap) Range(fn func(uint64, unsafe.Pointer) bool) {
 	s := h.state.Load()
-	if s.next != nil {
-		h.helpMigrateAll(s)
-	}
-	s = h.state.Load()
-
 	for i := uint64(0); i < s.size; i++ {
-		b := (*Bucket)(unsafe.Pointer(uintptr(s.base) + uintptr(i*128)))
-		meta := b.Metadata.Load()
-		O, _, _, P, _ := extractMasks(meta)
-		occupied := O &^ P // occupied, not tombstone
-		for occupied != 0 {
-			idx := firstMatch(occupied)
-			k := b.Keys[idx].Load()
-			v := unsafe.Pointer(b.Vals[idx].Load())
-			if !fn(k, v) {
+		b := s.bucket(i)
+		var keys [7]uint64
+		var vals [7]uintptr
+		var occupied uint8
+		for {
+			seq := b.seq.Load()
+			occupied = uint8(b.Metadata.Load() & 127)
+			for mask := occupied; mask != 0; mask &= mask - 1 {
+				slot := firstMatch(mask)
+				keys[slot] = b.Keys[slot].Load()
+				vals[slot] = b.Vals[slot].Load()
+			}
+			if seq&1 == 0 && b.seq.Load() == seq {
+				break
+			}
+			runtime.Gosched()
+		}
+		for mask := occupied; mask != 0; mask &= mask - 1 {
+			slot := firstMatch(mask)
+			if !fn(keys[slot], unsafe.Pointer(vals[slot])) {
 				return
 			}
-			occupied &= occupied - 1
 		}
 	}
 }

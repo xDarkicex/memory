@@ -45,7 +45,7 @@ func NewTypedMap[V any](cfg HashMapConfig) (*TypedMap[V], error) {
 	return &TypedMap[V]{raw: raw}, nil
 }
 
-// Put inserts a value wait-free into the map.
+// Put inserts a value into the map.
 func (m *TypedMap[V]) Put(key uint64, val *V) {
 	m.raw.Put(key, unsafe.Pointer(val))
 }
@@ -60,7 +60,7 @@ func (m *TypedMap[V]) PutIfAbsent(key uint64, val *V) (*V, bool) {
 	return (*V)(ptr), inserted
 }
 
-// Get retrieves a value wait-free from the map.
+// Get retrieves a value from the map.
 func (m *TypedMap[V]) Get(key uint64) (*V, bool) {
 	ptr, found := m.raw.Get(key)
 	if !found {
@@ -69,7 +69,7 @@ func (m *TypedMap[V]) Get(key uint64) (*V, bool) {
 	return (*V)(ptr), true
 }
 
-// Delete removes a value wait-free from the map.
+// Delete removes a value from the map.
 func (m *TypedMap[V]) Delete(key uint64) bool {
 	return m.raw.Delete(key)
 }

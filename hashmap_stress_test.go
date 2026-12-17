@@ -6,8 +6,7 @@ import (
 	"testing"
 )
 
-// TestHashMap_Stress_Concurrent tests extreme contention on the Hopscotch buckets
-// forcing CPU yielding via Spin() and wait-free Hopscotch displacements.
+// TestHashMap_Stress_Concurrent checks disjoint parallel writes and reads.
 func TestHashMap_Stress_Concurrent(t *testing.T) {
 	cfg := HashMapConfig{
 		Capacity:  1000000,
@@ -18,6 +17,7 @@ func TestHashMap_Stress_Concurrent(t *testing.T) {
 		t.Fatalf("Failed to init: %v", err)
 	}
 
+	defer m.Free()
 	var wg sync.WaitGroup
 	numRoutines := 64
 	numOps := 5000

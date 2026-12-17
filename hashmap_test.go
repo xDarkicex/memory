@@ -13,6 +13,7 @@ func TestHashMap_BasicPutGet(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to init: %v", err)
 	}
+	defer m.Free()
 
 	key := uint64(42)
 	arena, _ := NewArena(4096, 8)
@@ -36,6 +37,7 @@ func TestHashMap_PutIfAbsent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to init: %v", err)
 	}
+	defer m.Free()
 
 	arena, _ := NewArena(4096, 8)
 	defer arena.Free()
@@ -71,6 +73,7 @@ func TestHashMap_Delete(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to init: %v", err)
 	}
+	defer m.Free()
 
 	key := uint64(99)
 	arena, _ := NewArena(4096, 8)
@@ -89,29 +92,43 @@ func TestHashMap_Delete(t *testing.T) {
 	}
 }
 
+// Force overflow of one seven-slot bucket regardless of the hash mixer.
+func collidingKeys(m *HashMap) [8]uint64 {
+	var keys [8]uint64
+	mask := m.state.Load().size - 1
+	for k, i := uint64(0), 0; i < len(keys); k++ {
+		if hashKey(k)&mask == 0 {
+			keys[i] = k
+			i++
+		}
+	}
+	return keys
+}
+
 func TestHashMap_PutDoesNotDuplicateAfterTombstone(t *testing.T) {
 	m, err := NewHashMap(HashMapConfig{Capacity: 8, Alignment: 128})
 	if err != nil {
 		t.Fatalf("Failed to init: %v", err)
 	}
-
+	defer m.Free()
+	keys := collidingKeys(m)
 	arena, _ := NewArena(4096, 8)
 	defer arena.Free()
 	for i := 0; i < 8; i++ {
 		ptr, _ := arena.Alloc(8)
 		*(*int)(ptr) = i
-		m.Put(uint64(i*2), ptr)
+		m.Put(keys[i], ptr)
 	}
 
-	if !m.Delete(0) {
+	if !m.Delete(keys[0]) {
 		t.Fatalf("Delete returned false for existing key")
 	}
 
 	ptr, _ := arena.Alloc(8)
 	*(*int)(ptr) = 88
-	m.Put(14, ptr)
+	m.Put(keys[7], ptr)
 
-	got, ok := m.Get(14)
+	got, ok := m.Get(keys[7])
 	if !ok {
 		t.Fatalf("Get failed after updating key behind tombstone")
 	}
@@ -125,13 +142,13 @@ func TestHashMap_PutDoesNotDuplicateAfterTombstone(t *testing.T) {
 		b := (*Bucket)(unsafe.Pointer(uintptr(s.base) + uintptr(bIdx*128)))
 		meta := b.Metadata.Load()
 		for slot := uint32(0); slot < 7; slot++ {
-			if meta&(1<<slot) != 0 && b.Keys[slot].Load() == 14 {
+			if meta&(1<<slot) != 0 && b.Keys[slot].Load() == keys[7] {
 				seen++
 			}
 		}
 	}
 	if seen != 1 {
-		t.Fatalf("expected one copy of key 14, found %d", seen)
+		t.Fatalf("expected one copy of overflow key, found %d", seen)
 	}
 }
 
@@ -140,22 +157,23 @@ func TestHashMap_PutRecyclesTombstone(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to init: %v", err)
 	}
-
+	defer m.Free()
+	keys := collidingKeys(m)
 	arena, _ := NewArena(4096, 8)
 	defer arena.Free()
 	for i := 0; i < 7; i++ {
 		ptr, _ := arena.Alloc(8)
 		*(*int)(ptr) = i
-		m.Put(uint64(i*2), ptr)
+		m.Put(keys[i], ptr)
 	}
-	if !m.Delete(4) {
+	if !m.Delete(keys[2]) {
 		t.Fatalf("Delete returned false for existing key")
 	}
 
 	ptr, _ := arena.Alloc(8)
 	*(*int)(ptr) = 77
-	m.Put(100, ptr)
-	got, ok := m.Get(100)
+	m.Put(keys[7], ptr)
+	got, ok := m.Get(keys[7])
 	if !ok || *(*int)(got) != 77 {
 		t.Fatalf("Get failed after tombstone recycle: ok=%v", ok)
 	}
@@ -167,6 +185,7 @@ func TestHashMap_SWAR_Filtering(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to init: %v", err)
 	}
+	defer m.Free()
 
 	// Insert exactly 7 items (filling a single block)
 	arena, _ := NewArena(4096, 8)
@@ -180,7 +199,7 @@ func TestHashMap_SWAR_Filtering(t *testing.T) {
 	for i := uint64(1); i <= 7; i++ {
 		v, ok := m.Get(i)
 		if !ok || *(*int)(v) != int(i) {
-			t.Logf("SWAR mask failed to locate key %d: ok=%v v=%v", i, ok, v)
+			t.Fatalf("SWAR mask failed to locate key %d: ok=%v v=%v", i, ok, v)
 		}
 	}
 	runtime.KeepAlive(arena)
@@ -191,6 +210,7 @@ func TestHashMap_MigrateAllHandlesEmptyBuckets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to init: %v", err)
 	}
+	defer m.Free()
 
 	arena, _ := NewArena(4096, 8)
 	defer arena.Free()
@@ -268,7 +288,7 @@ func TestHashMap_ConcurrentResizeCompletes(t *testing.T) {
 		t.Fatalf("concurrent resize did not complete")
 	}
 
-	for key := uint64(0); key < 4096; key += 257 {
+	for key := uint64(0); key < 4096; key++ {
 		if _, ok := m.Get(key); !ok {
 			t.Fatalf("missing key after concurrent resize: %d", key)
 		}
