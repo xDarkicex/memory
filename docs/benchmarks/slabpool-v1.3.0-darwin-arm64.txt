@@ -1,0 +1,76 @@
+goos: darwin
+goarch: arm64
+pkg: github.com/xDarkicex/memory
+cpu: Apple M2
+BenchmarkSlabPoolMixed/Shared-8           	13923709	        15.38 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolMixed/Shared-8           	14560713	        16.61 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolMixed/Shared-8           	15672742	        16.33 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolMixed/SingleOwner-8      	37188159	         6.580 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolMixed/SingleOwner-8      	36382698	         6.728 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolMixed/SingleOwner-8      	36092260	         6.703 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolMixed/SyncPool-8         	30357331	         7.960 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolMixed/SyncPool-8         	30529495	         7.888 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolMixed/SyncPool-8         	30305264	         7.945 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolParallel-8               	95405318	         2.250 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolParallel-8               	95746272	         2.205 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolParallel-8               	100000000	         2.222 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolSyncParallel-8           	165714049	         1.532 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolSyncParallel-8           	167200051	         1.445 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolSyncParallel-8           	166593300	         1.468 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolWindow/Shared-8          	13359928	        17.70 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolWindow/Shared-8          	13830195	        21.64 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolWindow/Shared-8          	13974409	        17.46 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolWindow/SingleOwner-8     	38535644	         6.382 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolWindow/SingleOwner-8     	36993745	         6.410 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolWindow/SingleOwner-8     	38783433	         6.157 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolHandoff-8                	 8315587	        28.30 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolHandoff-8                	 8388478	        28.43 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolHandoff-8                	 8269196	        28.57 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolBatchHandoff-8           	22578228	         9.998 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolBatchHandoff-8           	22014391	        10.29 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolBatchHandoff-8           	21964947	        10.19 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolPressure-8               	 7973366	        36.70 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolPressure-8               	 8032195	        30.04 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolPressure-8               	 8164434	        29.60 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolSharedWorkerParallel-8   	393827572	         0.6156 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolSharedWorkerParallel-8   	393045813	         0.6127 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolSharedWorkerParallel-8   	393468958	         0.6047 ns/op	       0 B/op	       0 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/xDarkicex/memory
+cpu: Apple M2
+BenchmarkSlabPoolMixed/Shared-8           	14572538	        16.72 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolMixed/Shared-8           	15490866	        15.48 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolMixed/Shared-8           	15493408	        16.74 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolMixed/SingleOwner-8      	34672686	         6.660 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolMixed/SingleOwner-8      	35561481	         6.557 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolMixed/SingleOwner-8      	36898003	         6.564 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolMixed/SyncPool-8         	30561732	         7.930 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolMixed/SyncPool-8         	30241934	         7.946 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolMixed/SyncPool-8         	30240349	         7.879 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolParallel-8               	99714358	         2.391 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolParallel-8               	106087240	         2.254 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolParallel-8               	100000000	         2.328 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolSyncParallel-8           	162763038	         1.456 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolSyncParallel-8           	167413876	         1.466 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolSyncParallel-8           	165669294	         1.439 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolWindow/Shared-8          	13415846	        17.87 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolWindow/Shared-8          	13648156	        17.52 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolWindow/Shared-8          	13739834	        17.30 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolWindow/SingleOwner-8     	38119942	         6.215 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolWindow/SingleOwner-8     	38455122	         6.166 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolWindow/SingleOwner-8     	39230378	         6.144 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolHandoff-8                	 8301553	        28.41 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolHandoff-8                	 8400688	        28.31 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolHandoff-8                	 7807329	        28.34 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolBatchHandoff-8           	23300497	        10.33 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolBatchHandoff-8           	23903289	        10.31 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolBatchHandoff-8           	23630478	        10.40 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolPressure-8               	 8154423	        29.76 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolPressure-8               	 8041110	        31.34 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolPressure-8               	 7494996	        29.82 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolSharedWorkerParallel-8   	402920332	         0.5948 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolSharedWorkerParallel-8   	394161482	         0.6100 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSlabPoolSharedWorkerParallel-8   	393159837	         0.6057 ns/op	       0 B/op	       0 allocs/op
+PASS

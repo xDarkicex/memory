@@ -7,7 +7,7 @@
 [![Coverage](https://img.shields.io/endpoint?style=flat-square&url=https://raw.githubusercontent.com/xDarkicex/memory/coverage/coverage.json)](https://github.com/xDarkicex/memory/actions/workflows/test.yml)
 [![License](https://img.shields.io/badge/License-MIT-green.svg?style=flat-square)](LICENSE)
 
-Off-heap memory allocators for Go — GC-isolated, lock-free, backed by mmap.
+Off-heap memory allocators for Go backed by mmap.
 
 **Production-grade.** Deployed as the allocation layer in the
 [OpenClaw memory plugin](https://github.com/xDarkicex/openclaw-memory-libravdb)
@@ -15,10 +15,11 @@ vector database daemon, serving embeddings at scale across Linux, macOS, and Win
 48+ hours of continuous `-race` stress testing with zero crashes, zero data
 races, and zero memory leaks.
 
-Package `memory` provides four off-heap allocators and two off-heap maps:
+Package `memory` provides five off-heap allocators and two off-heap maps:
 
 - **`Arena`** — variable-size bump-pointer allocator (CAS, lock-free)
 - **`Pool`** — variable-size slab allocator (CAS, lock-free, bulk `Reset()`)
+- **`SlabPool`** — variable-size buffers with individual returns, shared or single-owner
 - **`FreeList`** — fixed-size lock-free allocator (Treiber stack, per-object `Deallocate()`)
 - **`ShardedFreeList`** — sharded fixed-size allocator (per-shard LIFO caches + Hyaline SMR, `Deallocate()` or `Retire()`)
 - **`HashMap`** — zero-allocation concurrent flat-array open-addressed map (cooperative migration, 100% off-heap)
@@ -33,9 +34,9 @@ Safe memory reclamation (SMR) for concurrent workloads is provided by Hyaline
 - **Off-heap** — allocations live in mmap'd memory, invisible to the Go GC
 - **Variable + fixed-size** — `Pool`/`Arena` for arbitrary sizes; `FreeList`/`ShardedFreeList` for fixed-size slots
 - **Bulk or per-object free** — `Pool.Reset()` bulk-frees everything; `FreeList.Deallocate()` frees individual slots; `ShardedFreeList.Retire()` defers reclamation via Hyaline SMR
-- **Hard memory bounds** — `PoolSize` caps total mmap'd bytes; no unbounded growth
-- **Lock-free hot paths** — CAS-based allocation across all allocator types; zero mutex contention on the fast path
-- **Zero heap allocations** — verified on every code path with `-benchmem`, escape analysis, and `GODEBUG=gctrace=1`
+- **Hard memory bounds** — `PoolSize` caps payload capacity. Allocator metadata may require additional space.
+- **Concurrency** — CAS-based allocation in Arena, Pool and FreeList. SlabPool uses sharded locks or explicit single ownership.
+- **Zero heap allocations on hot paths** — run the benchmarks with `-benchmem` to measure your workload.
 - **ShardedFreeList with adaptive backpressure** — PI-controlled batch flushing prevents pool exhaustion stalls under extreme oversubscription
 
 ## Install
@@ -49,6 +50,7 @@ go get github.com/xDarkicex/memory
 | Type | Allocation model | Free model | Concurrency | Best for |
 |------|-----------------|------------|-------------|----------|
 | `Pool` | Variable-size (CAS slab) | Bulk `Reset()` | Lock-free multi-producer | Request-scoped scratch buffers, parse buffers |
+| `SlabPool` | Variable-size classes and contiguous runs | Individual `Deallocate()`, bulk `Reset()` | Sharded or single-owner | Buffers with independent lifetimes |
 | `Arena` | Variable-size (CAS bump pointer) | `Reset()` (rewind) or `Free()` (destroy) | Lock-free multi-producer | Frame scratch, per-request temp data |
 | `FreeList` | Fixed-size (Treiber stack) | Per-object `Deallocate()` | Lock-free | Fixed-size object pools, per-vector allocations |
 | `ShardedFreeList` | Fixed-size (sharded + Hyaline SMR) | Per-object `Deallocate()` or `Retire()` | Lock-free, sharded by goroutine | High-concurrency fixed-size pools, vector DBs |
@@ -75,6 +77,38 @@ buf, err := pool.Allocate(4096) // off-heap, zero GC
 // use buf...
 pool.Reset() // bulk-free everything
 ```
+
+### SlabPool (variable-size, individual returns)
+
+Use this when buffers have independent lifetimes. The existing `Pool` retains
+its bulk-reset behavior.
+
+```go
+p, err := memory.NewSlabPool(memory.SlabPoolConfig{
+    PoolSize: 64 << 20, SlabSize: 64 << 10, Alignment: 64,
+})
+if err != nil { panic(err) }
+defer p.Free()
+
+buf, err := p.Allocate(1536)
+if err != nil { panic(err) }
+ptr, err := p.AllocatePtr(128) // unsafe.Pointer
+if err != nil { panic(err) }
+*(*uint64)(ptr) = 42
+
+if err := p.Deallocate(buf); err != nil { panic(err) }
+p.Trim() // ptr is still valid
+if err := p.DeallocatePtr(ptr); err != nil { panic(err) }
+```
+
+Use the shared pool directly for cross-goroutine returns. For repeated
+same-size work, give each goroutine a `w := p.Worker()` handle, return its
+buffers through that handle and call `w.Flush()` when idle. Each worker
+can hold one idle allocation against the shared budget.
+
+Reused bytes may contain old data. Enable `ZeroOnAlloc` when needed.
+Keep Go pointers out of off-heap storage. See the [SlabPool guide](docs/slab-pool.md)
+for ownership, batches, configuration, statistics and cleanup.
 
 ### Arena (variable-size, lock-free bump pointer)
 
@@ -185,6 +219,7 @@ sfl.Deallocate(slot) // fast path: shard cache, zero atomics
 - Large, bounded working sets where GC scan time dominates (vector DBs, graph engines, caches)
 - You need hard memory limits with no unbounded growth (unlike `sync.Pool`)
 - Fixed-size objects with high allocation churn — FreeList/ShardedFreeList are **13-17× faster than `make()`** and off-heap
+- Variable-size buffers with independent lifetimes — `SlabPool` supports individual returns
 - Variable-size allocations in scoped lifetimes — Pool/Arena with bulk Reset per request/frame/batch
 - Bulk allocation with zero GC pressure — 512MB of off-heap pages, 1M edges at 282ns/slot, GC never scans them
 - Cross-goroutine handoff with safe reclamation — ShardedFreeList + Hyaline SMR
@@ -193,14 +228,13 @@ sfl.Deallocate(slot) // fast path: shard cache, zero atomics
 
 - Allocations are tiny (<32B) and ultra-short-lived — Go stack allocation or `sync.Pool` is simpler and the overhead of off-heap management isn't justified
 - You need automatic memory management — callers must explicitly `Reset`, `Free`, or `Deallocate`/`Retire`. There is no GC safety net for off-heap memory
-- Variable-size per-object free — `Pool` only supports bulk `Reset()`; for per-object free you must use fixed-size allocators (`FreeList` / `ShardedFreeList`)
 - The CPU cost of allocation dominates your workload — off-heap allocation is 25× faster per slot and produces zero GC pressure (see Benchmarks), but if allocation speed isn't your bottleneck, the lifecycle management overhead may not be worth it
 
 ## Memory Model
 
-All allocations use `unix.Mmap` with `MAP_ANON | MAP_PRIVATE`. This memory is
-**not tracked by the Go GC** — no heap scanning, no `GOMEMLIMIT` pressure.
-The caller controls the lifecycle.
+Payloads live in OS mappings outside the Go heap. The GC does not scan
+these bytes or keep Go objects alive through pointers stored in them.
+Account for this memory separately when setting a process memory budget.
 
 ## API
 
@@ -210,9 +244,21 @@ The caller controls the lifecycle.
 pool, err := memory.NewPool(memory.AllocatorConfig{...}, 64)
 buf, err := pool.Allocate(size)       // off-heap, 0 heap allocs
 stats := pool.Stats()                 // atomic snapshot
-pool.Reset()                          // bulk-free, reuse mmap
+pool.Reset()                          // bulk-free, unmap current slabs
 pool.Free()                           // release mmap, invalidate pool
 ```
+
+### SlabPool
+
+| Method | Purpose |
+|---|---|
+| `NewSlabPool(SlabPoolConfig)` | Create a pool with a fixed payload budget |
+| `Allocate(size)`, `Deallocate(buf)` | Borrow and return a byte slice |
+| `AllocatePtr(size)`, `DeallocatePtr(ptr)` | Borrow and return an `unsafe.Pointer` |
+| `Worker()`, `worker.Flush()` | Cache one allocation locally and return it to the shared budget |
+| `BatchAllocate(size, dst)`, `BatchDeallocate(src)` | Process a pointer slice and report the completed prefix |
+| `Stats()`, `Trim()` | Inspect capacity or advise the OS to reclaim empty slabs |
+| `Reset()`, `Free()` | Invalidate all allocations, retaining or releasing the mapping respectively |
 
 ### Arena
 
@@ -232,7 +278,7 @@ slot, err := fl.Allocate()            // single fixed-size slot
 n, err := fl.BatchAllocate(dst[:])    // batch refill, amortizes CAS
 err := fl.Deallocate(slot)            // return to freelist
 stats := fl.Stats()
-fl.Reset()                            // bulk-free, reuse mmap
+fl.Reset()                            // bulk-free, unmap current slabs
 fl.Free()                             // release mmap
 ```
 
@@ -353,7 +399,8 @@ is also undefined behavior. The caller must ensure quiescence — no in-flight
 
 ### Generation counter
 
-`Reset()` increments a generation counter before unmapping slabs. Allocators
+For `SlabPool`, reset retains the mapping and invalidates worker reservations.
+For `Pool`, `Reset()` increments a generation counter before unmapping slabs. Allocators
 check the generation before and after their CAS: if the generation changed,
 the allocation is retried rather than returning a pointer into memory being
 unmapped. **This is best-effort, not a true RCU barrier.** The only guarantee
@@ -453,7 +500,8 @@ and use it before your second deallocate.
 | Error | Meaning |
 |-------|---------|
 | `ErrInvalidSize` | `size == 0` |
-| `ErrPoolExhausted` | `PoolSize` limit reached |
+| `ErrPoolExhausted` | Insufficient capacity or contiguous slabs for the request |
+| `ErrSlabPoolConfig` | Invalid slab geometry, alignment, or shard count |
 | `ErrMmapFailed` | OS `mmap` call failed (OOM, system limit, hugepage alignment) |
 | `ErrArenaExhausted` | Arena has insufficient space |
 | `ErrFreelistExhausted` | FreeList pool exhausted (all slots allocated) |
@@ -490,8 +538,24 @@ go test -bench=. -benchmem ./examples/parser-scratch/
 ## Benchmarks
 
 See [BENCHMARK.md](BENCHMARK.md) for extended methodology, raw data, and
-historical trends. Summary below. Apple M2, Go 1.25, Darwin (arm64). All paths
-show **0 heap allocations**.
+historical trends. The results below were measured on an Apple M2.
+
+### SlabPool
+
+Eight parallel workers, 1 KiB buffers, Go 1.25.7 on macOS arm64. Each
+cycle allocates a buffer, writes one byte and returns it. Numbers are
+medians of six runs. Throughput is aggregate across workers.
+
+| Mode | ns/op | Million cycles/s | Go allocs/op |
+|---|---:|---:|---:|
+| Shared SlabPool with one `Worker()` per goroutine | 0.608 | 1,645 | 0 |
+| `sync.Pool` | 1.461 | 684 | 0 |
+| Direct shared SlabPool | 2.252 | 444 | 0 |
+
+The worker cache delivered **2.4× the throughput of `sync.Pool`** for
+same-worker reuse. Direct shared allocation supports returning from a
+different goroutine and was slower than `sync.Pool` here.
+See [mixed sizes, handoffs and reproduction commands](BENCHMARK.md#slabpool-v130).
 
 ### HashMap RAG Map Workload
 
@@ -667,6 +731,17 @@ Go runtime metrics (`MemStats`) always report zero heap growth.
 | `Prealloc` | bool | false | Eagerly allocate `SlabCount` slabs at creation |
 | `UseHugePages` | bool | false | Use `MAP_HUGETLB` (Linux only; requires 2MB-aligned `SlabSize`) |
 
+### SlabPoolConfig
+
+| Field | Default | Constraint |
+|---|---:|---|
+| `PoolSize` | 64 MiB | Payload bytes, a multiple of `SlabSize`. Metadata is additional. |
+| `SlabSize` | 64 KiB | Power of two from the system page size to 1 GiB |
+| `Alignment` | 64 bytes | Power of two from 8 bytes to the system page size |
+| `Shards` | 8 | 1–1024, capped at the number of slabs |
+| `SingleOwner` | false | Enable only for serialized use |
+| `ZeroOnAlloc` | false | Clear requested bytes on every allocation |
+
 ### FreeListConfig (FreeList / ShardedFreeList)
 
 | Field | Type | Default | Description |
@@ -742,7 +817,9 @@ macOS uses `MADV_FREE` (lazy).
 | HyalineEnter | O(1), one uncontended CAS; bounded 64-slot probe on saturation | None |
 | HyalineLeave | O(batches retired during this protection interval) | None |
 | PID controller | O(1) every 100ms, background | None |
-| Reset | O(n slabs) munmap | None |
+| Pool.Reset | O(n slabs) munmap | Requires quiescence |
+| SlabPool.Worker cache hit | O(1) with zeroing disabled | Worker-local |
+| SlabPool.Stats / Trim | O(n slabs + shard caches) | All shards in shared mode |
 
 ### PID adaptive threshold (ShardedFreeList)
 
@@ -771,19 +848,13 @@ A process-wide heap pressure monitor is available via
 
 ### Coverage
 
-**90.8% statement coverage** on the main package. Remaining uncovered branches
-are impractical guard clauses (`math.MaxInt` overflow on exabyte allocations,
-mmap/munmap OS-level error paths not mockable without function-pointer
-indirection) and non-deterministic Hyaline race-condition edges.
-
-Zero 0%-coverage functions remain in the main package. All four allocator types,
-all helper APIs, the watchdog, Hyaline SMR, shard caches, and the PID
-controller have full coverage.
+Run `go test -cover .` for current package coverage. SlabPool tests cover
+individual returns, mixed sizes, concurrent use, worker reservations,
+batch errors, trimming, reset and Go heap allocation counts.
 
 ### Race Detector
 
-Every test passes `go test -race -count=10` — zero races, zero panics. The race
-detector found and was used to fix:
+Run `go test -race ./...` to check concurrent use. Previous fixes include
 - Non-atomic generation counter reads across all allocator types
 - `shardNode.slabID`/`next` field races
 - `Clear` vs `Report` on `sync.Map` observer

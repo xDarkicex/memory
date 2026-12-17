@@ -14,6 +14,76 @@
 
 ---
 
+## SlabPool v1.3.0
+
+Measured on Apple M2, darwin/arm64, Go 1.25.7, GOMAXPROCS=8.
+[Raw samples](docs/benchmarks/slabpool-v1.3.0-darwin-arm64.txt) ·
+[Benchmark source](slab_pool_bench_test.go) · [Ownership guide](docs/slab-pool.md)
+
+Each row reports six 200 ms runs with default pool settings unless indicated.
+All rows reported **0 B/op and 0 allocs/op** at benchmark precision.
+Pool construction is outside the timed loop. Reuse leaves bytes dirty by
+default. These results measure a warm working set, with no full-buffer clear.
+
+### Parallel reuse
+
+Eight goroutines repeatedly acquire a 1 KiB buffer, write one byte and
+return it. The workers share one pool. The `sync.Pool` baseline stores
+pointers to avoid allocating slice headers. Go reports elapsed wall time
+divided by total cycles across all goroutines. A sub-nanosecond result
+describes aggregate throughput, not individual request latency.
+
+| Workload | Benchmark suffix | Median ns/op | Range ns/op |
+|---|---|---:|---:|
+| One local handle per goroutine | `SharedWorkerParallel` | 0.608 | 0.595–0.616 |
+| Standard library | `SyncParallel` | 1.461 | 1.439–1.532 |
+| Direct shared pool | `Parallel` | 2.252 | 2.205–2.391 |
+
+One `Worker()` per goroutine delivered about 2.4× the throughput of
+`sync.Pool` in this test. Each handle can retain one idle buffer against
+the shared budget until it is flushed or changes size. Direct shared
+operations allow cross-goroutine returns and were slower than `sync.Pool`.
+
+### Mixed sizes and handoffs
+
+| Workload | Benchmark suffix | Median ns/op | Range ns/op |
+|---|---|---:|---:|
+| Mixed sizes, shared | `Mixed/Shared` | 16.470 | 15.380–16.740 |
+| Mixed sizes, serialized | `Mixed/SingleOwner` | 6.620 | 6.557–6.728 |
+| Mixed sizes, eight standard pools | `Mixed/SyncPool` | 7.938 | 7.879–7.960 |
+| 256 live buffers, shared | `Window/Shared` | 17.610 | 17.300–21.640 |
+| 256 live buffers, serialized | `Window/SingleOwner` | 6.191 | 6.144–6.410 |
+| Producer and consumer, individual calls | `Handoff` | 28.375 | 28.300–28.570 |
+| Producer and consumer, batch API | `BatchHandoff` | 10.300 | 9.998–10.400 |
+| One slab under pressure | `Pressure` | 29.930 | 29.600–36.700 |
+
+- **Mixed** cycles through 64, 129, 256, 640, 1024, 1536, 4096 and
+  16384 bytes on one goroutine. SlabPool returns slices. The standard
+  baseline selects a preconfigured pointer pool for each size.
+- **Window** keeps 256 live 1 KiB allocations and replaces one each cycle.
+- **Handoff** transfers groups of up to 128 pointers over channels from
+  producer to consumer. Both rows include channel overhead and report
+  time per buffer. The batch API improved throughput about 2.8×.
+- **Pressure** alternates 64 and 128 bytes in one 64 KiB slab, forcing
+  the allocator to change its size class repeatedly.
+
+### Reproduce
+
+Run from the repository root. The original samples used two groups of
+three runs. Scheduler placement, OS activity and CPU frequency affect timing.
+
+```sh
+go test -run '^$' -bench '^BenchmarkSlabPool(SharedWorkerParallel|Parallel|SyncParallel|Mixed|Window|Handoff|BatchHandoff|Pressure)$' -cpu=8 -benchmem -benchtime=200ms -count=6 .
+go test -race -run '^TestSlabPool' -cpu=1,2,8 .
+```
+
+For fixed-size comparisons with fresh Go heap allocations, run
+`go test -run '^$' -bench '^BenchmarkSlabPool$' -benchmem .`.
+The Go heap case forces the buffer to escape. A new Go slice starts
+zeroed, while cached buffers can contain previous data.
+
+---
+
 ## 1.2 — Global Freelist Contention Profile
 
 **Setup:** `FreeList`, SlotSize=64, Prealloc=true, single shared pool

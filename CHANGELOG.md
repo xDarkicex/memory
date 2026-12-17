@@ -1,6 +1,35 @@
 # Changelog
 
-## Unreleased
+## [v1.3.0] — 2026-12-16
+
+### Added
+
+- [SlabPool](docs/slab-pool.md) supports variable-size off-heap buffers,
+  individual returns, byte slices, raw pointers, batch operations, optional
+  zeroing and a worker-local cache backed by one shared budget.
+- [SlabPool benchmarks](BENCHMARK.md#slabpool-v130) cover parallel reuse,
+  mixed sizes, live buffers and cross-goroutine handoffs. Existing `Pool`
+  allocation and bulk reset semantics are unchanged.
+
+### Fixed
+
+- HashMap now serializes writers sharing a home bucket and checks read
+  consistency during slot reuse. Concurrent `PutIfAbsent` calls can no
+  longer publish duplicate keys through the previous insertion race.
+- Cooperative migration freezes each source bucket before copying it.
+  Generation descriptors use the mmap prefix. Aligned keys now distribute
+  across buckets. Insertion panics if a required growth mapping fails.
+
+## [v1.2.11] — 2026-12-16
+
+- Removed a shared allocation sequence counter from FreeList while
+  preserving the off-heap double-free guard.
+
+## [v1.2.10] — 2026-12-16
+
+- Added portable spin helpers and a Linux riscv64 build check.
+
+## [v1.2.9] — 2026-08-11
 
 ### Changed
 
