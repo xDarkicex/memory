@@ -534,3 +534,29 @@ func TestFreeListGenerationTableDoesNotScaleGoHeap(t *testing.T) {
 		t.Fatal("Free did not release the mmap-backed generation table")
 	}
 }
+
+func TestFreeListBatchSlotFlags(t *testing.T) {
+	cfg := DefaultFreeListConfig()
+	cfg.PoolSize, cfg.SlabSize, cfg.SlotSize = 4096, 4096, 64
+	cfg.SlabCount = 1
+	fl, err := NewFreeList(cfg, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fl.Free()
+
+	var slots [64][]byte
+	for round := 0; round < 2; round++ {
+		if n, err := fl.BatchAllocate(slots[:]); err != nil || n != len(slots) {
+			t.Fatalf("BatchAllocate = (%d, %v), want (%d, nil)", n, err, len(slots))
+		}
+		for i, slot := range slots {
+			if err := fl.Deallocate(slot); err != nil {
+				t.Fatalf("slot %d: %v", i, err)
+			}
+			if err := fl.Deallocate(slot); err != ErrDoubleDeallocation {
+				t.Fatalf("slot %d: second deallocation returned %v", i, err)
+			}
+		}
+	}
+}

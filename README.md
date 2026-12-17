@@ -435,8 +435,8 @@ sfl.HyalineLeave(guard)
 
 ### Double-free detection
 
-Both `Deallocate` and `Retire` detect double-frees via per-slot generation
-counters. Attempting to free or retire the same slot twice returns
+Both `Deallocate` and `Retire` detect double-frees via per-slot atomic
+flags stored outside the Go heap. Attempting to free or retire the same slot twice returns
 `ErrDoubleDeallocation`. This is a safety net, not a correctness guarantee
 under races — once you deallocate a slot, another goroutine can allocate
 and use it before your second deallocate.

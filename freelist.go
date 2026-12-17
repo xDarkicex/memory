@@ -16,7 +16,7 @@
 //   - Allocations are tiny and short-lived — Go's stack allocator wins
 //
 // Sharp edges:
-//   - Double-free is detected via per-slot generation counters (best-effort).
+//   - Double-free is detected via per-slot allocation flags (best-effort).
 //   - Use-after-free is undefined behavior (segfault or silent corruption).
 //   - ABA problem on the freelist head is mitigated by a 16-bit generation tag
 //     packed into the upper bits of the CAS word. The tag wraps every 65,536
@@ -130,14 +130,13 @@ type FreeList struct {
 	slabLen     atomic.Int32
 	slabCap     int
 
-	// Double-free detection: per-slot allocation sequence numbers. The table
+	// Double-free detection: per-slot allocation flags. The table
 	// is an anonymous mmap rather than []atomic.Uint64 so a large off-heap pool
 	// never creates a matching capacity-proportional Go-heap allocation.
 	// slotGenBase points to slotGenLen consecutive, 8-byte-aligned atomics.
 	slotGenBase uintptr
 	slotGenLen  uint64
 	slotGenSize uint64
-	allocSeq    atomic.Uint64
 
 	// Pre-computed values.
 	slotsPerSlab uint64
@@ -484,12 +483,10 @@ func (fl *FreeList) batchPop(buf []unsafe.Pointer) int {
 	return len(buf)
 }
 
-// BatchAllocate pops up to len(slots) off-heap memory slots with a single CAS.
+// BatchAllocate pops up to len(slots) off-heap memory slots.
 // Fills the provided slice with []byte views. Returns the count allocated
 // (≤ len(slots), 0 if pool is empty) and any error from slab growth.
 //
-// Accounting is batched: allocated counter and allocSeq are updated once for
-// the batch, not per slot. slotGen is still set per slot (unavoidable).
 // Zero heap allocations — caller provides the slots buffer.
 //
 //go:nocheckptr
@@ -523,9 +520,8 @@ func (fl *FreeList) BatchAllocate(slots [][]byte) (int, error) {
 			continue
 		}
 
-		// Batch accounting: single atomic increment per counter.
+		// Batch accounting: one shared increment for the batch.
 		fl.allocated.Add(uint64(count) * slotSize)
-		lastSeq := fl.allocSeq.Add(uint64(count))
 
 		for i := 0; i < count; i++ {
 			ptr := batch[i]
@@ -533,9 +529,7 @@ func (fl *FreeList) BatchAllocate(slots [][]byte) (int, error) {
 			structIdx := int(unpackStructIdx(meta))
 			base := uintptr(unsafe.Pointer(&fl.slabStructs[structIdx].data[0]))
 			si := fl.slotIndex(ptr, base, structIdx)
-			// Distribute sequence numbers: slot i gets lastSeq - (count-1-i).
-			seq := lastSeq - uint64(count-1-i)
-			fl.slotGeneration(si).Store(seq)
+			fl.slotGeneration(si).Store(1)
 			slots[i] = unsafe.Slice((*byte)(ptr), int(slotSize))
 		}
 		return count, nil
@@ -550,7 +544,7 @@ func (fl *FreeList) slotIndex(ptr unsafe.Pointer, base uintptr, structIdx int) u
 	return uint64(structIdx)*fl.slotsPerSlab + uint64(offset)/fl.cfg.SlotSize
 }
 
-// slotGeneration returns the generation counter for a slot. The table is
+// slotGeneration returns the allocation flag for a slot. The table is
 // anonymous mmap memory, page aligned by the kernel and naturally aligned for
 // atomic.Uint64. It remains live until Free unmaps it; Reset merely clears it.
 //
@@ -616,9 +610,8 @@ func (fl *FreeList) Allocate() ([]byte, error) {
 		slotSize := fl.cfg.SlotSize
 		fl.allocated.Add(slotSize)
 
-		// Set double-free guard: store alloc sequence number.
-		seq := fl.allocSeq.Add(1)
-		fl.slotGeneration(fl.slotIndex(ptr, base, structIdx)).Store(seq)
+		// Set double-free guard: only zero vs nonzero matters for deallocation.
+		fl.slotGeneration(fl.slotIndex(ptr, base, structIdx)).Store(1)
 
 		return unsafe.Slice((*byte)(ptr), int(slotSize)), nil
 	}
@@ -758,7 +751,6 @@ func (fl *FreeList) Reset() {
 
 	fl.reserved.Store(0)
 	fl.allocated.Store(0)
-	fl.allocSeq.Store(0)
 }
 
 // Free releases all mmap'd memory. The FreeList must not be used after Free.
@@ -778,7 +770,6 @@ func (fl *FreeList) Free() error {
 	fl.slabLen.Store(0)
 	fl.slabMu.Unlock()
 
-	fl.allocSeq.Store(0)
 	fl.reserved.Store(0)
 	fl.allocated.Store(0)
 	fl.freed.Store(true)
