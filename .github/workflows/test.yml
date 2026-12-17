@@ -19,6 +19,9 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Cross-compile for linux/riscv64
+        run: GOOS=linux GOARCH=riscv64 CGO_ENABLED=0 go build .
+
       - name: Run tests with coverage (exclude examples)
         run: |
           go test -v -race -coverprofile=coverage.out -coverpkg=./... $(go list ./... | grep -v /examples/)
