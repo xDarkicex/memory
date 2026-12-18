@@ -34,8 +34,7 @@ func ArenaAlloc[T any](arena *Arena) (*T, error) {
 	if err != nil {
 		return nil, err
 	}
-	var zero T
-	*p = zero
+	clear(unsafe.Slice((*byte)(unsafe.Pointer(p)), unsafe.Sizeof(*p)))
 	return p, nil
 }
 
@@ -99,9 +98,11 @@ func ArenaSliceUninitialized[T any](arena *Arena, capacity int) ([]T, error) {
 	if capacity == 0 {
 		return nil, nil
 	}
-	var typed *T
-	sz := unsafe.Sizeof(*typed) * uintptr(capacity)
-	ptr, err := arena.Alloc(uint64(sz))
+	sz, ok := sliceBytes[T](capacity)
+	if !ok {
+		return nil, ErrInvalidSize
+	}
+	ptr, err := arena.Alloc(sz)
 	if err != nil {
 		return nil, err
 	}
@@ -128,14 +129,13 @@ func MustArenaSliceUninitialized[T any](arena *Arena, capacity int) []T {
 }
 
 // ArenaNewString copies s into an arena-backed buffer and returns a string
-// pointing into the arena. The string header is a value type — it can
-// live in a struct field off-heap, and the GC will trace the header
-// but the backing data is in mmap'd memory (no GC scan needed).
+// pointing into the arena. Discard all copies before Reset or Free.
+// The GC does not trace pointers stored inside mapped records.
 //
 // Example:
 //
 //	type Dog struct{ Name string }
-//	dog, _ := MustArenaAlloc[Dog](arena)
+//	dog := MustArenaAlloc[Dog](arena)
 //	dog.Name = MustArenaNewString(arena, "Rex")
 func ArenaNewString(arena *Arena, s string) (string, error) {
 	if len(s) == 0 {
@@ -147,7 +147,7 @@ func ArenaNewString(arena *Arena, s string) (string, error) {
 	}
 	dst := unsafe.Slice((*byte)(ptr), len(s))
 	copy(dst, s)
-	return string(dst), nil
+	return unsafe.String((*byte)(ptr), len(s)), nil
 }
 
 // MustArenaNewString is ArenaNewString but panics on error.
@@ -170,8 +170,14 @@ func MustArenaNewString(arena *Arena, s string) string {
 //	toys = ArenaAppend(arena, toys, Toy{"bone"}, Toy{"ball"})
 //	toys = ArenaAppend(arena, toys, Toy{"stick"}) // panics if len exceeds 4
 func ArenaAppend[T any](arena *Arena, slice []T, elems ...T) []T {
-	if len(slice)+len(elems) > cap(slice) {
+	return appendBounded(slice, elems)
+}
+
+func appendBounded[T any](slice, elems []T) []T {
+	if len(elems) > cap(slice)-len(slice) {
 		panic(ErrArenaCapacityExceeded)
 	}
-	return append(slice, elems...)
+	out := slice[:len(slice)+len(elems)]
+	copy(out[len(slice):], elems)
+	return out
 }

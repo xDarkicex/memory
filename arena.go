@@ -9,7 +9,6 @@
 package memory
 
 import (
-	"fmt"
 	"math"
 	"sync/atomic"
 	"unsafe"
@@ -19,34 +18,40 @@ import (
 // Uses a CAS loop for lock-free allocation — safe for multiple concurrent producers.
 // Single-producer use is the recommended usage pattern for best performance.
 type Arena struct {
-	offset atomic.Uint64
-	data   []byte
-	mmapd  bool
-	align  uint64
+	offset       atomic.Uint64
+	data         []byte
+	mmapd        bool
+	mappedHandle bool
+	align        uint64
 }
 
 // NewArena creates a new off-heap memory arena with custom power-of-2 alignment.
 func NewArena(size uint64, align uint64) (*Arena, error) {
+	return initArena(&Arena{}, size, align)
+}
+
+func initArena(a *Arena, size uint64, align uint64) (*Arena, error) {
 	if size > math.MaxInt {
-		return nil, fmt.Errorf("arena size %d exceeds addressable int range", size)
+		return nil, ErrInvalidSize
 	}
 	if align == 0 {
 		align = 64 // AVX-512 / VMOVAPS safe default
 	}
 	if align&(align-1) != 0 {
-		return nil, fmt.Errorf("alignment must be a power of 2, got %d", align)
+		return nil, ErrInvalidAlignment
 	}
-	
+
 	data, err := mmapAnonymous(int(size))
 	if err != nil {
 		return nil, ErrMmapFailed
 	}
 
-	return &Arena{
+	*a = Arena{
 		data:  data,
 		mmapd: true,
 		align: align,
-	}, nil
+	}
+	return a, nil
 }
 
 // Alloc allocates from the arena using pure CAS spin-loop.
@@ -95,6 +100,9 @@ func (a *Arena) Free() error {
 		a.data = nil // Prevent use-after-free
 	}
 	a.offset.Store(0)
+	if a.mappedHandle {
+		return munmapRaw(uintptr(unsafe.Pointer(a)), uint64(unsafe.Sizeof(*a)))
+	}
 	return nil
 }
 

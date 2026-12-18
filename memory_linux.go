@@ -11,8 +11,7 @@ import (
 // Falls back to regular mmap if huge pages are unavailable.
 func (p *Pool) mmapSlab(slabSize uint64) ([]byte, error) {
 	if p.cfg.UseHugePages {
-		data, err := unix.Mmap(-1, 0, int(slabSize), unix.PROT_READ|unix.PROT_WRITE,
-			unix.MAP_ANON|unix.MAP_PRIVATE|unix.MAP_HUGETLB)
+		data, err := mapHugeSlab(slabSize)
 		if err != nil {
 			// MAP_HUGETLB requires root or hugepage support; fall back to regular mmap
 			return p.mmapSlabRegular(slabSize)
@@ -42,8 +41,7 @@ func (p *Pool) mmapSlabRegular(slabSize uint64) ([]byte, error) {
 // Falls back to regular mmap if huge pages are unavailable.
 func (fl *FreeList) mmapSlab(slabSize uint64) ([]byte, error) {
 	if fl.cfg.UseHugePages {
-		data, err := unix.Mmap(-1, 0, int(slabSize), unix.PROT_READ|unix.PROT_WRITE,
-			unix.MAP_ANON|unix.MAP_PRIVATE|unix.MAP_HUGETLB)
+		data, err := mapHugeSlab(slabSize)
 		if err != nil {
 			return fl.mmapSlabRegular(slabSize)
 		}
@@ -106,4 +104,16 @@ func HintFreeLinux(ptr unsafe.Pointer, length int) {
 	pageBase := unsafe.Add(ptr, -int(pageOffset))
 	pageLen := (pageOffset + uintptr(length) + pageSize - 1) &^ (pageSize - 1)
 	_ = unix.Madvise(unsafe.Slice((*byte)(pageBase), pageLen), unix.MADV_FREE)
+}
+
+// Use the same raw mapping ownership as ordinary slabs.
+func mapHugeSlab(size uint64) ([]byte, error) {
+	if size == 0 || size > uint64(^uint(0)>>1) {
+		return nil, ErrInvalidSize
+	}
+	addr, _, errno := unix.Syscall6(unix.SYS_MMAP, 0, uintptr(size), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_ANON|unix.MAP_PRIVATE|unix.MAP_HUGETLB, 0, 0)
+	if errno != 0 {
+		return nil, ErrMmapFailed
+	}
+	return unsafe.Slice((*byte)(unsafe.Pointer(addr)), size), nil
 }

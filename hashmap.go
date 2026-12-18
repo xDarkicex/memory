@@ -39,7 +39,7 @@ var _ [128 - unsafe.Sizeof(mapPrefix{})]byte
 
 func newMapRegion(count uint64) (*mapPrefix, error) {
 	if count == 0 || count > uint64(^uintptr(0))/128-1 {
-		return nil, errors.New("hashmap capacity overflow")
+		return nil, ErrInvalidSize
 	}
 	size := count*128 + 128
 	addr, err := mmapRawAnonymous(size)
@@ -65,22 +65,26 @@ type HashMap struct {
 
 // NewHashMap creates a map with mmap-backed buckets.
 func NewHashMap(cfg HashMapConfig) (*HashMap, error) {
+	return initHashMap(&HashMap{}, cfg)
+}
+
+func initHashMap(h *HashMap, cfg HashMapConfig) (*HashMap, error) {
 	if cfg.Alignment == 0 {
 		cfg.Alignment = 128 // Default to Apple Silicon / AVX-512 optimal alignment
 	}
 	if cfg.Alignment&(cfg.Alignment-1) != 0 {
-		return nil, errors.New("Alignment must be a power of 2")
+		return nil, ErrInvalidAlignment
 	}
 
 	capacity := nextPow2(max(cfg.Capacity, 8))
 	if capacity == 0 {
-		return nil, errors.New("hashmap capacity overflow")
+		return nil, ErrInvalidSize
 	}
 	region, err := newMapRegion(nextPow2((capacity + 6) / 7))
 	if err != nil {
 		return nil, err
 	}
-	h := &HashMap{cfg: cfg}
+	*h = HashMap{cfg: cfg}
 	h.state.Store(&region.current)
 	return h, nil
 }

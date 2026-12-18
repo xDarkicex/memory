@@ -22,6 +22,9 @@ import (
 // N shards each own LIFO caches backed by a shared FreeList for batch refills.
 // Safe memory reclamation is provided by Hyaline (hyaline.go).
 type ShardedFreeList struct {
+	backing   FreeList
+	adaptive  bool
+	metadata  metadataRegion
 	cfg       FreeListConfig
 	global    *FreeList
 	shards    []shard
@@ -46,12 +49,19 @@ const shardedFreeListMetadataSize = 44
 // If numShards <= 0, defaults to 64 (over-provisioned to reduce hash collisions
 // across GOMAXPROCS cores without requiring procpin).
 func NewShardedFreeList(cfg FreeListConfig, align uint64, numShards int) (*ShardedFreeList, error) {
+	return initShardedFreeList(&ShardedFreeList{}, cfg, align, numShards, true)
+}
+
+func initShardedFreeList(sfl *ShardedFreeList, cfg FreeListConfig, align uint64, numShards int, adaptive bool) (*ShardedFreeList, error) {
 	if numShards <= 0 {
 		numShards = 64
 	}
 	if numShards&(numShards-1) != 0 {
 		n := 1
 		for n < numShards {
+			if n > int(^uint(0)>>2) {
+				return nil, ErrInvalidSize
+			}
 			n <<= 1
 		}
 		numShards = n
@@ -65,23 +75,29 @@ func NewShardedFreeList(cfg FreeListConfig, align uint64, numShards int) (*Shard
 		align = 8
 	}
 
-	global, err := NewFreeList(cfg, align)
+	global, err := initFreeList(&sfl.backing, cfg, align)
 	if err != nil {
 		return nil, err
 	}
 
-	shards := make([]shard, numShards)
-
-	sfl := &ShardedFreeList{
-		// NewFreeList normalizes and aligns SlotSize. The wrapper must use the
-		// same geometry for returned slice lengths and slab-index arithmetic.
-		cfg:       global.cfg,
-		global:    global,
-		shards:    shards,
-		numShards: numShards,
+	metadata, err := mapMetadata(numShards, unsafe.Sizeof(shard{}))
+	if err != nil {
+		_ = global.Free()
+		return nil, err
 	}
+	cursor := metadata.base
+	shards := takeTable[shard](&cursor, numShards)
+
+	sfl.metadata = metadata
+	sfl.adaptive = adaptive
+	sfl.cfg = global.cfg
+	sfl.global = global
+	sfl.shards = shards
+	sfl.numShards = numShards
 	hyalineHeaderInit(&sfl.hyHeader)
-	defaultShardedFreeListPID.register(sfl)
+	if sfl.adaptive {
+		defaultShardedFreeListPID.register(sfl)
+	}
 
 	return sfl, nil
 }
@@ -128,7 +144,7 @@ func (sfl *ShardedFreeList) cacheFresh(sh *shard, slot []byte, shardIdx int) {
 		return
 	}
 	if err := sfl.global.Deallocate(slot); err != nil {
-		panic("memory: failed to return fresh-cache overflow to global freelist: " + err.Error())
+		panic(err)
 	}
 }
 
@@ -260,7 +276,7 @@ func (sfl *ShardedFreeList) Deallocate(slot []byte) error {
 	var structIdx int
 	var base uintptr
 	fastPathOK := false
-	if meta := *(*uint32)(unsafe.Add(ptr, 40)); int(unpackStructIdx(meta)) >= 0 && int(unpackStructIdx(meta)) < len(sfl.global.slabStructs) {
+	if meta := *(*uint32)(unsafe.Add(ptr, 40)); int(unpackStructIdx(meta)) >= 0 && int(unpackStructIdx(meta)) < int(sfl.global.slabLen.Load()) {
 		si := int(unpackStructIdx(meta))
 		b := uintptr(unsafe.Pointer(&sfl.global.slabStructs[si].data[0]))
 		off := uintptr(ptr) - b
@@ -329,7 +345,7 @@ func (sfl *ShardedFreeList) Retire(slot []byte) error {
 	var structIdx int
 	var base uintptr
 	fastPathOK := false
-	if meta := *(*uint32)(unsafe.Add(ptr, 40)); int(unpackStructIdx(meta)) >= 0 && int(unpackStructIdx(meta)) < len(sfl.global.slabStructs) {
+	if meta := *(*uint32)(unsafe.Add(ptr, 40)); int(unpackStructIdx(meta)) >= 0 && int(unpackStructIdx(meta)) < int(sfl.global.slabLen.Load()) {
 		si := int(unpackStructIdx(meta))
 		b := uintptr(unsafe.Pointer(&sfl.global.slabStructs[si].data[0]))
 		off := uintptr(ptr) - b
@@ -380,7 +396,9 @@ func (sfl *ShardedFreeList) Retire(slot []byte) error {
 // Reset releases all in-flight slots and reinitializes shards.
 // WARNING: Not concurrent-safe. Caller must ensure quiescence.
 func (sfl *ShardedFreeList) Reset() {
-	defaultShardedFreeListPID.unregister(sfl)
+	if sfl.adaptive {
+		defaultShardedFreeListPID.unregister(sfl)
+	}
 	sfl.gen.Add(1)
 	sfl.global.Reset()
 	hyalineHeaderInit(&sfl.hyHeader)
@@ -393,14 +411,23 @@ func (sfl *ShardedFreeList) Reset() {
 	}
 
 	// Restart the adaptive PID state for the new lifecycle.
-	defaultShardedFreeListPID.register(sfl)
+	if sfl.adaptive {
+		defaultShardedFreeListPID.register(sfl)
+	}
 }
 
 // Free releases all resources. The allocator must not be used after Free.
 func (sfl *ShardedFreeList) Free() error {
-	defaultShardedFreeListPID.unregister(sfl)
+	if sfl.adaptive {
+		defaultShardedFreeListPID.unregister(sfl)
+	}
 	sfl.gen.Add(1)
-	return sfl.global.Free()
+	sfl.shards = nil
+	err := sfl.global.Free()
+	if e := sfl.metadata.free(); err == nil {
+		err = e
+	}
+	return err
 }
 
 // Stats returns a point-in-time snapshot of allocator state.

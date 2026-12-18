@@ -39,6 +39,46 @@ Safe memory reclamation (SMR) for concurrent workloads is provided by Hyaline
 - **Zero heap allocations on hot paths** — run the benchmarks with `-benchmem` to measure your workload.
 - **ShardedFreeList with adaptive backpressure** — PI-controlled batch flushing prevents pool exhaustion stalls under extreme oversubscription
 
+## Keeping handles and data off the Go heap
+
+Use `NewOffHeapArena` for the root and the `New...In` constructors for
+child handles. Each child owns its own backing mappings. The arena holds
+the handles and any data allocated directly from it. Construction failures
+can consume handle space until the arena resets.
+
+```go
+func example() error {
+    root, err := memory.NewOffHeapArena(1<<20, 64)
+    if err != nil { return err }
+    defer root.Free()
+
+    pool, err := memory.NewSlabPoolIn(root, memory.SlabPoolConfig{})
+    if err != nil { return err }
+    defer pool.Free()
+
+    ids, err := memory.SlabPoolSlice[uint64](pool, 32)
+    if err != nil { return err }
+    ids = memory.SlabPoolAppend(pool, ids, 10, 20)
+    return memory.SlabPoolDeallocSlice(pool, ids)
+}
+```
+
+- Stop readers and free all children before resetting or freeing the root.
+  Free the root exactly once. Its handle is itself unmapped by Free.
+  Arena strings and slices are invalid after Reset or Free.
+- Use `ArenaAppend`, `PoolAppend` or `SlabPoolAppend` to panic on capacity
+  overflow. Built-in append can move the backing array to the Go heap.
+  Keep the original base and capacity for slab slice release.
+- Store only scalar data and references to live off-heap data in mapped
+  records. Go cannot keep heap objects alive through these references.
+- `NewShardedFreeListIn` uses a fixed Hyaline threshold. The ordinary
+  constructor uses a shared adaptive scheduler. Ordinary constructors,
+  the watchdog, PID scheduling and public Unix mapping registration can
+  allocate Go memory. Go runtime activity is outside allocator control.
+- `TestOffHeapLifecycle` measures the Linux construction, allocation, resize
+  and teardown paths. Run `go test -run 'TestOffHeapLifecycle|TestTypedHelpersZeroAlloc'`
+  with the Go version and build flags used for deployment.
+
 ## Install
 
 ```

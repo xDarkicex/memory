@@ -33,7 +33,6 @@ package memory
 
 import (
 	"errors"
-	"fmt"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -93,7 +92,8 @@ type slabEntry struct {
 // Allocate pops the head; Deallocate pushes back. When the free list is
 // empty, a new slab is mmap'd.
 type FreeList struct {
-	cfg FreeListConfig
+	metadata metadataRegion
+	cfg      FreeListConfig
 
 	// Hot path: each atomic on its own cache line to prevent false sharing.
 	// head is the ABA-tagged freelist head pointer — written every alloc/dealloc.
@@ -151,6 +151,10 @@ type freelistSlab struct {
 
 // NewFreeList creates a new fixed-size freelist allocator.
 func NewFreeList(cfg FreeListConfig, align uint64) (*FreeList, error) {
+	return initFreeList(&FreeList{}, cfg, align)
+}
+
+func initFreeList(fl *FreeList, cfg FreeListConfig, align uint64) (*FreeList, error) {
 	if cfg.SlotSize < 32 {
 		cfg.SlotSize = 32
 	}
@@ -169,7 +173,7 @@ func NewFreeList(cfg FreeListConfig, align uint64) (*FreeList, error) {
 		if HugepageSize == 0 {
 			cfg.UseHugePages = false
 		} else if cfg.SlabSize%HugepageSize != 0 {
-			return nil, errors.New("SlabSize must be a multiple of HugepageSize when UseHugePages is enabled")
+			return nil, ErrHugePageAlignment
 		}
 	}
 
@@ -178,42 +182,52 @@ func NewFreeList(cfg FreeListConfig, align uint64) (*FreeList, error) {
 		align = 64 // AVX-512 / VMOVAPS safe default
 	}
 	if align&(align-1) != 0 {
-		return nil, fmt.Errorf("Alignment must be a power of 2, got %d", align)
+		return nil, ErrInvalidAlignment
 	}
 
 	slotSize := (cfg.SlotSize + align - 1) &^ (align - 1)
 
+	if slotSize < cfg.SlotSize {
+		return nil, ErrInvalidSize
+	}
 	slotsPerSlab := cfg.SlabSize / slotSize
 	if slotsPerSlab == 0 {
-		return nil, errors.New("SlabSize must be >= SlotSize")
+		return nil, ErrInvalidSize
 	}
 
-	// Pre-allocate all backing arrays — single heap alloc batch, never resized.
-	maxSlabs := int((cfg.PoolSize + cfg.SlabSize - 1) / cfg.SlabSize)
+	// Pre-allocate all backing arrays — one mapping, never resized.
+	maxSlabs := int((cfg.PoolSize-1)/cfg.SlabSize + 1)
 	if maxSlabs < cfg.SlabCount {
 		maxSlabs = cfg.SlabCount
 	}
 
 	if uint64(maxSlabs) > math.MaxUint64/slotsPerSlab {
-		return nil, errors.New("freelist slot generation table size overflows uint64")
+		return nil, ErrInvalidSize
 	}
 	totalSlots := uint64(maxSlabs) * slotsPerSlab
 	if totalSlots > math.MaxUint64/uint64(unsafe.Sizeof(atomic.Uint64{})) {
-		return nil, errors.New("freelist slot generation table byte size overflows uint64")
+		return nil, ErrInvalidSize
 	}
 	slotGenSize := totalSlots * uint64(unsafe.Sizeof(atomic.Uint64{}))
 	slotGenBase, err := mmapRawAnonymous(slotGenSize)
 	if err != nil {
-		return nil, fmt.Errorf("mmap slot generation table: %w", err)
+		return nil, err
 	}
 
-	fl := &FreeList{
+	metadata, err := mapMetadata(maxSlabs, unsafe.Sizeof((*freelistSlab)(nil))+unsafe.Sizeof(freelistSlab{})+unsafe.Sizeof(slabEntry{}))
+	if err != nil {
+		_ = munmapRaw(slotGenBase, slotGenSize)
+		return nil, err
+	}
+	cursor := metadata.base
+	*fl = FreeList{
+		metadata:     metadata,
 		cfg:          cfg,
 		slotsPerSlab: slotsPerSlab,
 		align:        align,
-		slabBuf:      make([]*freelistSlab, maxSlabs),
-		slabStructs:  make([]freelistSlab, maxSlabs),
-		slabBase:     make([]slabEntry, maxSlabs),
+		slabBuf:      takeTable[*freelistSlab](&cursor, maxSlabs),
+		slabStructs:  takeTable[freelistSlab](&cursor, maxSlabs),
+		slabBase:     takeTable[slabEntry](&cursor, maxSlabs),
 		slabCap:      maxSlabs,
 		slotGenBase:  slotGenBase,
 		slotGenLen:   totalSlots,
@@ -225,12 +239,12 @@ func NewFreeList(cfg FreeListConfig, align uint64) (*FreeList, error) {
 	// required by the tagged-pointer ABA scheme (see tagShift/ptrMask).
 	data, err := mmapAnonymous(PageSize)
 	if err != nil {
-		_ = fl.freeSlotGenerations()
-		return nil, fmt.Errorf("cannot validate VA space: %w", err)
+		_ = fl.Free()
+		return nil, err
 	}
 	if !packedRegionFits(uintptr(unsafe.Pointer(&data[0])), uint64(len(data))) {
 		munmap(data)
-		_ = fl.freeSlotGenerations()
+		_ = fl.Free()
 		return nil, ErrLA57
 	}
 	munmap(data)
@@ -366,7 +380,7 @@ func (fl *FreeList) growSlab() error {
 // mmapSlabBase is the base mmap implementation shared across platforms.
 func (fl *FreeList) mmapSlabBase(slabSize uint64) ([]byte, error) {
 	if slabSize > math.MaxInt {
-		return nil, fmt.Errorf("slab size %d exceeds addressable int range", slabSize)
+		return nil, ErrInvalidSize
 	}
 	data, err := mmapAnonymous(int(slabSize))
 	if err != nil {
@@ -633,7 +647,7 @@ func (fl *FreeList) Deallocate(slot []byte) error {
 	var structIdx int
 	var base uintptr
 	fastPathOK := false
-	if meta := *(*uint32)(unsafe.Add(ptr, 24)); int(unpackStructIdx(meta)) >= 0 && int(unpackStructIdx(meta)) < len(fl.slabStructs) {
+	if meta := *(*uint32)(unsafe.Add(ptr, 24)); int(unpackStructIdx(meta)) >= 0 && int(unpackStructIdx(meta)) < int(fl.slabLen.Load()) {
 		si := int(unpackStructIdx(meta))
 		b := uintptr(unsafe.Pointer(&fl.slabStructs[si].data[0]))
 		off := uintptr(ptr) - b
@@ -773,7 +787,12 @@ func (fl *FreeList) Free() error {
 	fl.reserved.Store(0)
 	fl.allocated.Store(0)
 	fl.freed.Store(true)
-	return fl.freeSlotGenerations()
+	fl.slabBuf, fl.slabStructs, fl.slabBase = nil, nil, nil
+	err := fl.freeSlotGenerations()
+	if e := fl.metadata.free(); err == nil {
+		err = e
+	}
+	return err
 }
 
 // PreallocSlabCount reports the number of allocated slabs.

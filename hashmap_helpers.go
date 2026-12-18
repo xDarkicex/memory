@@ -32,9 +32,7 @@ func nextPow2(v uint64) uint64 {
 // TypedMap provides a type-safe generic wrapper around HashMap for typed values.
 // Keys are strictly uint64 (which must be pre-hashed or casted integers) to avoid
 // reflection overhead on the hot path.
-type TypedMap[V any] struct {
-	raw *HashMap
-}
+type TypedMap[V any] HashMap
 
 // NewTypedMap creates a new zero-allocation concurrent TypedMap.
 func NewTypedMap[V any](cfg HashMapConfig) (*TypedMap[V], error) {
@@ -42,18 +40,18 @@ func NewTypedMap[V any](cfg HashMapConfig) (*TypedMap[V], error) {
 	if err != nil {
 		return nil, err
 	}
-	return &TypedMap[V]{raw: raw}, nil
+	return (*TypedMap[V])(raw), nil
 }
 
 // Put inserts a value into the map.
 func (m *TypedMap[V]) Put(key uint64, val *V) {
-	m.raw.Put(key, unsafe.Pointer(val))
+	(*HashMap)(m).Put(key, unsafe.Pointer(val))
 }
 
 // PutIfAbsent inserts val only when key is absent.
 // It returns the existing or inserted value and whether this call inserted it.
 func (m *TypedMap[V]) PutIfAbsent(key uint64, val *V) (*V, bool) {
-	ptr, inserted := m.raw.PutIfAbsent(key, unsafe.Pointer(val))
+	ptr, inserted := (*HashMap)(m).PutIfAbsent(key, unsafe.Pointer(val))
 	if ptr == nil {
 		return nil, inserted
 	}
@@ -62,7 +60,7 @@ func (m *TypedMap[V]) PutIfAbsent(key uint64, val *V) (*V, bool) {
 
 // Get retrieves a value from the map.
 func (m *TypedMap[V]) Get(key uint64) (*V, bool) {
-	ptr, found := m.raw.Get(key)
+	ptr, found := (*HashMap)(m).Get(key)
 	if !found {
 		return nil, false
 	}
@@ -71,7 +69,7 @@ func (m *TypedMap[V]) Get(key uint64) (*V, bool) {
 
 // Delete removes a value from the map.
 func (m *TypedMap[V]) Delete(key uint64) bool {
-	return m.raw.Delete(key)
+	return (*HashMap)(m).Delete(key)
 }
 
 // Free releases the underlying HashMap generations. It must not race with map
@@ -80,5 +78,5 @@ func (m *TypedMap[V]) Free() error {
 	if m == nil {
 		return nil
 	}
-	return m.raw.Free()
+	return (*HashMap)(m).Free()
 }

@@ -10,17 +10,18 @@
 package memory
 
 import (
-	"fmt"
 	"math"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 )
 
 // Pool manages an off-heap memory pool with mmap-backed slabs.
 // Uses per-slab sharding for lock-free O(1) allocation in the hot path.
 // CRITICAL: Allocations are 8-byte aligned for SIMD/ARM safety.
 type Pool struct {
-	cfg AllocatorConfig
+	metadata metadataRegion
+	cfg      AllocatorConfig
 
 	// Memory accounting (all atomic for lock-free reads)
 	reserved  atomic.Uint64 // Total bytes mmap'd (physical limit)
@@ -63,6 +64,10 @@ type slab struct {
 // NewPool creates a new off-heap memory pool.
 // Returns *Pool pointer - no global singleton race.
 func NewPool(cfg AllocatorConfig, align uint64) (*Pool, error) {
+	return initPool(&Pool{}, cfg, align)
+}
+
+func initPool(p *Pool, cfg AllocatorConfig, align uint64) (*Pool, error) {
 	if cfg.SlabCount <= 0 {
 		cfg.SlabCount = 16
 	}
@@ -81,13 +86,13 @@ func NewPool(cfg AllocatorConfig, align uint64) (*Pool, error) {
 			// Huge pages not supported on this platform; silently disable
 			cfg.UseHugePages = false
 		} else if cfg.SlabSize%HugepageSize != 0 {
-			return nil, fmt.Errorf("SlabSize must be a multiple of HugepageSize (%d bytes) when UseHugePages is enabled", HugepageSize)
+			return nil, ErrHugePageAlignment
 		}
 	}
 
-	// Pre-allocate slabBuf backing array — single heap alloc, never resized.
+	// Pre-allocate slabBuf backing array — one mapping, never resized.
 	// maxSlabs = ceil(PoolSize / SlabSize), clamped to at least SlabCount.
-	maxSlabs := int((cfg.PoolSize + cfg.SlabSize - 1) / cfg.SlabSize)
+	maxSlabs := int((cfg.PoolSize-1)/cfg.SlabSize + 1)
 	if maxSlabs < cfg.SlabCount {
 		maxSlabs = cfg.SlabCount
 	}
@@ -96,23 +101,30 @@ func NewPool(cfg AllocatorConfig, align uint64) (*Pool, error) {
 		align = 64 // AVX-512 / VMOVAPS safe default
 	}
 	if align&(align-1) != 0 {
-		return nil, fmt.Errorf("Alignment must be a power of 2, got %d", align)
+		return nil, ErrInvalidAlignment
 	}
 
-	p := &Pool{
-		cfg:         cfg,
-		align:       align,
-		alignMask:   align - 1,
-		slabBuf:       make([]*slab, maxSlabs),
-		slabStructs:   make([]slab, maxSlabs),
-		largeBuf:      make([]*slab, maxSlabs),
-		largeStructs:  make([]slab, maxSlabs),
+	metadata, err := mapMetadata(maxSlabs, 2*(unsafe.Sizeof((*slab)(nil))+unsafe.Sizeof(slab{})))
+	if err != nil {
+		return nil, err
+	}
+	cursor := metadata.base
+	*p = Pool{
+		metadata:     metadata,
+		cfg:          cfg,
+		align:        align,
+		alignMask:    align - 1,
+		slabBuf:      takeTable[*slab](&cursor, maxSlabs),
+		slabStructs:  takeTable[slab](&cursor, maxSlabs),
+		largeBuf:     takeTable[*slab](&cursor, maxSlabs),
+		largeStructs: takeTable[slab](&cursor, maxSlabs),
 	}
 
 	// Pre-allocate initial slabs if configured
 	if cfg.Prealloc {
-		totalPrealloc := uint64(cfg.SlabCount) * cfg.SlabSize
-		if totalPrealloc > cfg.PoolSize {
+
+		if uint64(cfg.SlabCount) > cfg.PoolSize/cfg.SlabSize {
+			_ = metadata.free()
 			return nil, ErrPoolExhausted
 		}
 
@@ -126,6 +138,7 @@ func NewPool(cfg AllocatorConfig, align uint64) (*Pool, error) {
 						p.reserved.Add(-cfg.SlabSize)
 					}
 				}
+				_ = metadata.free()
 				return nil, ErrMmapFailed
 			}
 			s := &p.slabStructs[i]
@@ -148,7 +161,7 @@ func NewPool(cfg AllocatorConfig, align uint64) (*Pool, error) {
 // mmapSlabBase is the base mmap implementation shared across platforms.
 func (p *Pool) mmapSlabBase(slabSize uint64) ([]byte, error) {
 	if slabSize > math.MaxInt {
-		return nil, fmt.Errorf("slab size %d exceeds addressable int range", slabSize)
+		return nil, ErrInvalidSize
 	}
 	data, err := mmapAnonymous(int(slabSize))
 	if err != nil {
@@ -420,6 +433,8 @@ func (p *Pool) Reset() {
 func (p *Pool) Free() {
 	p.release()
 	p.freed.Store(true)
+	p.slabBuf, p.slabStructs, p.largeBuf, p.largeStructs = nil, nil, nil, nil
+	_ = p.metadata.free()
 }
 
 // release unmaps all slabs and resets accounting state.
@@ -475,10 +490,10 @@ func (p *Pool) Stats() PoolStats {
 // PoolStats holds detailed memory pool statistics.
 type PoolStats struct {
 	Reserved  uint64 // Total bytes mmap'd (physical limit)
-	Allocated  uint64 // Bytes actually allocated from slabs
-	Committed  uint64 // Bytes mmap'd for large allocations
-	PeakUsage  uint64 // Peak single large allocation
-	SlabCount  int32
-	SlabSize   uint64
-	Align      uint64
+	Allocated uint64 // Bytes actually allocated from slabs
+	Committed uint64 // Bytes mmap'd for large allocations
+	PeakUsage uint64 // Peak single large allocation
+	SlabCount int32
+	SlabSize  uint64
+	Align     uint64
 }

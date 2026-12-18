@@ -10,7 +10,8 @@ func (m *IDMap) triggerResize(s *idMapState) error {
 	if err != nil {
 		return err
 	}
-	wrapper := &idMapState{
+	wrapper := &(*idMapPrefix)(unsafe.Pointer(next)).migration
+	*wrapper = idMapState{
 		base:     s.base,
 		size:     s.size,
 		mmapSize: s.mmapSize,
@@ -18,9 +19,9 @@ func (m *IDMap) triggerResize(s *idMapState) error {
 		retired:  s.retired,
 	}
 	wrapper.bucketsRemaining.Store(s.size)
-	next.retired = wrapper
+	next.retired = s
 	if !m.state.CompareAndSwap(s, wrapper) {
-		_ = munmapRaw(uintptr(next.base), next.mmapSize)
+		_ = next.unmap()
 	}
 	return nil
 }

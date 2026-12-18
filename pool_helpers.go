@@ -41,20 +41,23 @@ func MustPoolAlloc[T any](pool *Pool) *T {
 
 // PoolSlice allocates a backing array of cap T from the pool and returns a
 // slice with len=0, cap=cap. append works normally until capacity is
-// exhausted, at which point Go falls back to the heap.
+// exhausted, at which point Go falls back to the heap. Use PoolAppend to
+// panic before overflow.
 //
 // Example:
 //
 //	ids, err := PoolSlice[int64](pool, 256)
 //	if err != nil { ... }
-//	ids = append(ids, 1, 2, 3) // stays off-heap (cap=256)
+//	ids = PoolAppend(pool, ids, 1, 2, 3) // stays off-heap (cap=256)
 func PoolSlice[T any](pool *Pool, cap int) ([]T, error) {
 	if cap == 0 {
 		return nil, nil
 	}
-	var ptr *T
-	sz := unsafe.Sizeof(*ptr) * uintptr(cap)
-	buf, err := pool.Allocate(uint64(sz))
+	sz, ok := sliceBytes[T](cap)
+	if !ok {
+		return nil, ErrInvalidSize
+	}
+	buf, err := pool.Allocate(sz)
 	if err != nil {
 		return nil, err
 	}
@@ -68,4 +71,9 @@ func MustPoolSlice[T any](pool *Pool, cap int) []T {
 		panic(err)
 	}
 	return s
+}
+
+// PoolAppend panics before exceeding the mapped capacity.
+func PoolAppend[T any](pool *Pool, s []T, elems ...T) []T {
+	return appendBounded(s, elems)
 }

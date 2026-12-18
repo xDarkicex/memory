@@ -1,5 +1,23 @@
 # Changelog
 
+## [v1.4.0] — 2026-12-18
+
+### Added
+
+- `NewOffHeapArena` and `New*In` constructors place allocator and map
+  handles in mapped storage. Free children before freeing the root exactly
+  once. `NewShardedFreeListIn` uses a fixed Hyaline threshold.
+- Typed SlabPool allocation, slice and release helpers support individual
+  returns. `PoolAppend` and `SlabPoolAppend` enforce slice capacity.
+
+### Fixed
+
+- `ArenaNewString` keeps its bytes in the arena. Discard strings before
+  resetting or freeing the arena.
+- Allocator metadata and IDMap resize descriptors now use mapped storage.
+  Typed maps reuse the underlying map handle.
+- Freelist release validates cached slab indexes against published slabs.
+
 ## [v1.3.0] — 2026-12-16
 
 ### Added

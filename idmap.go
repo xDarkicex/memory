@@ -67,7 +67,7 @@ type idMapState struct {
 // bounds retired bucket memory below the current generation's size.
 type IDMap struct {
 	state  atomic.Pointer[idMapState]
-	keys   *Arena
+	keys   Arena
 	closed atomic.Bool
 }
 
@@ -78,6 +78,10 @@ type idMapKey struct {
 }
 
 func NewIDMap(cfg IDMapConfig) (*IDMap, error) {
+	return initIDMap(&IDMap{}, cfg)
+}
+
+func initIDMap(m *IDMap, cfg IDMapConfig) (*IDMap, error) {
 	if cfg.Alignment == 0 {
 		cfg.Alignment = 128
 	}
@@ -102,12 +106,12 @@ func NewIDMap(cfg IDMapConfig) (*IDMap, error) {
 	if err != nil {
 		return nil, err
 	}
-	keys, err := NewArena(cfg.KeyBytes, 8)
+	_, err = initArena(&m.keys, cfg.KeyBytes, 8)
 	if err != nil {
-		_ = munmapRaw(uintptr(state.base), state.mmapSize)
+		_ = state.unmap()
 		return nil, err
 	}
-	m := &IDMap{keys: keys}
+
 	m.state.Store(state)
 	return m, nil
 }
@@ -120,16 +124,32 @@ func idMapBucketCount(capacity uint64) uint64 {
 	return nextPow2(buckets)
 }
 
+// Each candidate owns its migration descriptor until publication. Only
+// current descriptors are linked into the retired chain.
+type idMapPrefix struct {
+	current, migration idMapState
+}
+
+var _ [idMapBucketBytes - unsafe.Sizeof(idMapPrefix{})]byte
+
+func (s *idMapState) unmap() error {
+	return munmapRaw(uintptr(s.base)-idMapBucketBytes, s.mmapSize)
+}
+
 func allocateIDMapState(bucketCount uint64) (*idMapState, error) {
-	if bucketCount == 0 || bucketCount > math.MaxUint64/uint64(idMapBucketBytes) {
+	if bucketCount == 0 || bucketCount > math.MaxUint64/uint64(idMapBucketBytes)-1 {
 		return nil, ErrInvalidSize
 	}
-	size := bucketCount * uint64(idMapBucketBytes)
+	size := (bucketCount + 1) * uint64(idMapBucketBytes)
 	addr, err := mmapRawAnonymous(size)
 	if err != nil {
 		return nil, err
 	}
-	return &idMapState{base: unsafe.Pointer(addr), size: bucketCount, mmapSize: size}, nil
+	region := (*idMapPrefix)(unsafe.Pointer(addr))
+	region.current.base = unsafe.Add(unsafe.Pointer(region), idMapBucketBytes)
+	region.current.size = bucketCount
+	region.current.mmapSize = size
+	return &region.current, nil
 }
 
 func (m *IDMap) PutString(id string, value unsafe.Pointer) error {
@@ -229,18 +249,19 @@ func (m *IDMap) Free() error {
 	s := m.state.Swap(nil)
 	var firstErr error
 	for s != nil {
+		older := s.retired
 		if s.base != nil {
-			if err := munmapRaw(uintptr(s.base), s.mmapSize); err != nil && firstErr == nil {
+			if err := s.unmap(); err != nil && firstErr == nil {
 				firstErr = err
 			}
 		}
-		s = s.retired
+		s = older
 	}
-	if m.keys != nil {
+	if m.keys.data != nil {
 		if err := m.keys.Free(); err != nil && firstErr == nil {
 			firstErr = err
 		}
-		m.keys = nil
+
 	}
 	return firstErr
 }

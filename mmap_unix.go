@@ -8,7 +8,16 @@ import (
 )
 
 func mmapAnonymous(size int) ([]byte, error) {
-	return unix.Mmap(-1, 0, size, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_ANON|unix.MAP_PRIVATE)
+	// Internal mappings have a single owner. Avoid x/sys's heap-backed
+	// registry, keeping its validation for the public mapping API.
+	if size <= 0 {
+		return nil, ErrInvalidSize
+	}
+	addr, err := mmapRawAnonymous(uint64(size))
+	if err != nil {
+		return nil, err
+	}
+	return unsafe.Slice((*byte)(unsafe.Pointer(addr)), size), nil
 }
 
 // MmapAnonymous allocates size bytes of anonymous off-heap memory via mmap.
@@ -16,7 +25,7 @@ func mmapAnonymous(size int) ([]byte, error) {
 // barriers, no scanning, no GC pressure. The caller is responsible for
 // releasing it with Munmap when done.
 func MmapAnonymous(size int) ([]byte, error) {
-	return mmapAnonymous(size)
+	return unix.Mmap(-1, 0, size, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_ANON|unix.MAP_PRIVATE)
 }
 
 func MmapFileReadOnly(fd int, offset int64, size int) ([]byte, error) {
@@ -30,7 +39,7 @@ func MmapFile(fd int, offset int64, size int, writable bool) ([]byte, error) {
 	if offset < 0 {
 		return nil, unix.EINVAL
 	}
-	
+
 	var stat unix.Stat_t
 	if err := unix.Fstat(fd, &stat); err != nil {
 		return nil, err
@@ -42,17 +51,17 @@ func MmapFile(fd int, offset int64, size int, writable bool) ([]byte, error) {
 	pageSize := int64(unix.Getpagesize())
 	alignOffset := offset & ^(pageSize - 1)
 	diff := int(offset - alignOffset)
-	
+
 	prot := unix.PROT_READ
 	if writable {
 		prot |= unix.PROT_WRITE
 	}
-	
+
 	data, err := unix.Mmap(fd, alignOffset, diff+size, prot, unix.MAP_SHARED)
 	if err != nil {
 		return nil, err
 	}
-	
+
 	return data[diff:], nil
 }
 
@@ -82,12 +91,15 @@ func Munmap(data []byte) error {
 	pageSize := uintptr(unix.Getpagesize())
 	alignPtr := ptr & ^(pageSize - 1)
 	diff := ptr - alignPtr
-	
+
 	baseSlice := unsafe.Slice((*byte)(unsafe.Pointer(alignPtr)), int(diff)+cap(data))
 	return unix.Munmap(baseSlice)
 }
 
 // Keep munmap for internal package use
 func munmap(data []byte) error {
-	return Munmap(data)
+	if len(data) == 0 {
+		return nil
+	}
+	return munmapRaw(uintptr(unsafe.Pointer(unsafe.SliceData(data))), uint64(len(data)))
 }

@@ -92,6 +92,10 @@ var ErrSlabPoolConfig = errors.New("invalid slab pool size, alignment or shard c
 // NewSlabPool reserves the payload and pointer-free metadata. No additional
 // mappings or Go objects are required as the pool fills.
 func NewSlabPool(c SlabPoolConfig) (*SlabPool, error) {
+	return initSlabPool(&SlabPool{}, c)
+}
+
+func initSlabPool(p *SlabPool, c SlabPoolConfig) (*SlabPool, error) {
 	if c.PoolSize == 0 {
 		c.PoolSize = 64 << 20
 	}
@@ -132,7 +136,7 @@ func NewSlabPool(c SlabPoolConfig) (*SlabPool, error) {
 	}
 	base := unsafe.Pointer(addr)
 	meta := unsafe.Add(base, c.PoolSize)
-	p := &SlabPool{
+	*p = SlabPool{
 		base:       base,
 		size:       c.PoolSize,
 		mapped:     mapped,

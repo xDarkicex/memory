@@ -16,7 +16,7 @@ const (
 	shardedPIDMaxThreshold    = hyalineK + 1
 )
 
-var defaultShardedFreeListPID = newSharedPIDController(shardedPIDInterval)
+var defaultShardedFreeListPID = sharedPIDController{interval: shardedPIDInterval}
 
 type sharedPIDController struct {
 	mu       sync.Mutex
@@ -33,13 +33,6 @@ type sharedPIDEntry struct {
 	integral float64
 }
 
-func newSharedPIDController(interval time.Duration) *sharedPIDController {
-	return &sharedPIDController{
-		entries:  make(map[*ShardedFreeList]*sharedPIDEntry),
-		interval: interval,
-	}
-}
-
 func (p *sharedPIDController) register(sfl *ShardedFreeList) {
 	p.mu.Lock()
 	for p.stopping {
@@ -49,6 +42,9 @@ func (p *sharedPIDController) register(sfl *ShardedFreeList) {
 		p.mu.Lock()
 	}
 
+	if p.entries == nil {
+		p.entries = make(map[*ShardedFreeList]*sharedPIDEntry)
+	}
 	p.entries[sfl] = &sharedPIDEntry{sfl: sfl}
 	if !p.running {
 		p.startLocked()
