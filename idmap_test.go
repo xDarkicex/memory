@@ -498,3 +498,41 @@ func TestIDMapReuseZeroHeapAllocations(t *testing.T) {
 		t.Fatalf("got %v allocations per reuse", n)
 	}
 }
+
+func TestIDMapKeyComparisonBoundaries(t *testing.T) {
+	arena, err := NewArena(4096, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer arena.Free()
+	ptr, err := arena.Alloc(130)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := unsafe.Slice((*byte)(ptr), 130)
+	for n := 0; n <= 129; n++ {
+		b := make([]byte, n+2)
+		for i := 0; i < n; i++ {
+			a[i+1] = byte(i)
+			b[i+2] = byte(i)
+		}
+		key, err := idMapBytesKey(b[2:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		equal := func() bool {
+			return idMapKeysEqual(uintptr(unsafe.Pointer(unsafe.SliceData(a[1:]))), uint32(n), key)
+		}
+		if !equal() {
+			t.Fatalf("equal keys rejected at length %d", n)
+		}
+		for i := 2; i < len(b); i++ {
+			b[i] ^= 1
+			if equal() {
+				t.Fatalf("missed difference at offset %d for length %d", i-2, n)
+			}
+			b[i] ^= 1
+		}
+
+	}
+}

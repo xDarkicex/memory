@@ -118,16 +118,10 @@ func (m *IDMap) putInnerReserved(s *idMapState, key idMapKey, value unsafe.Point
 					return nil, false, errIDMapRetry
 				}
 				bucket.Vals[slot].Store(uintptr(value))
-				for {
-					current := bucket.Metadata.Load()
-					if current&(idMapMigratingBit|idMapMigratedBit) != 0 ||
-						current&(uint64(1)<<(idMapOccupiedShift+uint64(slot))) == 0 {
-						idMapClearReservation(bucket, reserveBit)
-						return nil, false, errIDMapRetry
-					}
-					if bucket.Metadata.CompareAndSwap(current, current&^reserveBit) {
-						break
-					}
+				// Usually the reservation is the only metadata change.
+				// Preserve concurrent reservations from in-flight insertions.
+				if !bucket.Metadata.CompareAndSwap(meta|reserveBit, meta) {
+					idMapClearReservation(bucket, reserveBit)
 				}
 				// Once published, a subsequent delete/reuse must not cause
 				// this put to run again and resurrect the old key.
@@ -207,9 +201,15 @@ func (m *IDMap) reserveAndPublish(bucket *IDBucket, slot uint32, tomb bool, key 
 	if tomb {
 		bucket.reuse.Add(1)
 	}
-	bucket.Hashes[slot].Store(key.hash)
+	// Reinsertions often reuse the same hash or key length. Avoid an atomic write
+	// when the reserved slot already holds it.
+	if !tomb || bucket.Hashes[slot].Load() != key.hash {
+		bucket.Hashes[slot].Store(key.hash)
+	}
 	bucket.KeyPtrs[slot].Store(uintptr(storedKey))
-	bucket.KeyLens[slot].Store(key.len)
+	if !tomb || bucket.KeyLens[slot].Load() != key.len {
+		bucket.KeyLens[slot].Store(key.len)
+	}
 	bucket.Vals[slot].Store(uintptr(value))
 
 	fingerprintShift := idMapFingerprintAt + uint64(slot)*8
