@@ -1,5 +1,20 @@
 # Changelog
 
+## [v1.4.1] — 2026-12-18
+
+### Fixed
+
+- IDMap validates slot reuse before reading key bytes or updating a match.
+  Concurrent deletion and reinsertion can no longer redirect a stale lookup,
+  update or delete to a replacement key. Bucket size remains 128 bytes.
+- Windows HashMap and IDMap growth no longer allocate on the Go heap.
+
+### Performance
+
+- Reduce redundant atomic stores on reinsertion and streamline key comparison
+  and reservation release. See [PR #5](https://github.com/xDarkicex/memory/pull/5)
+  for regression tests and throughput measurements.
+
 ## [v1.4.0] — 2026-12-18
 
 ### Added
