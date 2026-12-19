@@ -46,7 +46,9 @@ type IDBucket struct {
 	KeyPtrs  [4]atomic.Uintptr
 	Vals     [4]atomic.Uintptr
 	KeyLens  [4]atomic.Uint32
-	_        [8]byte
+	// Incremented before overwriting a tombstone. Metadata alone can
+	// repeat when a replacement key has the same fingerprint.
+	reuse atomic.Uint64
 }
 
 type idMapState struct {
@@ -318,21 +320,18 @@ func idMapKeysEqual(stored uintptr, storedLen uint32, key idMapKey) bool {
 	}
 	left := unsafe.Pointer(stored)
 	right := key.ptr
-	offset := uintptr(0)
-	remaining := storedLen
-	for remaining >= 8 {
+	if storedLen < 8 {
+		return unsafe.String((*byte)(left), storedLen) == unsafe.String((*byte)(right), storedLen)
+	}
+	// End with a full word inside the key. Overlap is harmless and avoids
+	// a byte loop for lengths that are not multiples of eight.
+	last := uintptr(storedLen) - 8
+	for offset := uintptr(0); offset < last; offset += 8 {
 		if *(*uint64)(unsafe.Add(left, offset)) != *(*uint64)(unsafe.Add(right, offset)) {
 			return false
 		}
-		offset += 8
-		remaining -= 8
 	}
-	for i := uint32(0); i < remaining; i++ {
-		if *(*byte)(unsafe.Add(left, offset+uintptr(i))) != *(*byte)(unsafe.Add(right, offset+uintptr(i))) {
-			return false
-		}
-	}
-	return true
+	return *(*uint64)(unsafe.Add(left, last)) == *(*uint64)(unsafe.Add(right, last))
 }
 
 func idMapBucket(s *idMapState, index uint64) *IDBucket {

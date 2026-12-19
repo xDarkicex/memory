@@ -162,3 +162,32 @@ func BenchmarkSyncMapMixedParallel(b *testing.B) {
 		}
 	})
 }
+
+// BenchmarkIDMapReuse measures one delete and one tombstone publication.
+// Each publication consumes one aligned key in the append-only arena.
+func BenchmarkIDMapReuse(b *testing.B) {
+	m, err := NewIDMap(IDMapConfig{Capacity: 8, KeyBytes: (uint64(b.N) + 1) * 8})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer m.Free()
+	a, err := NewArena(4096, 8)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer a.Free()
+	v := unsafe.Pointer(MustArenaAlloc[uint64](a))
+	if err := m.PutString("key", v); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if !m.DeleteString("key") {
+			b.Fatal("missing key")
+		}
+		if err := m.PutString("key", v); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

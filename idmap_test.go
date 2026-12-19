@@ -370,3 +370,169 @@ func TestIDMapSteadyStateZeroHeapAllocations(t *testing.T) {
 	}
 	runtime.KeepAlive(values)
 }
+
+// Force identical metadata and hash before and after reuse. Neither a
+// second Metadata load nor a full hash comparison can detect this ABA.
+func TestIDMapRejectsStaleSlotAfterReuse(t *testing.T) {
+	m, err := NewIDMap(IDMapConfig{Capacity: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Free()
+	arena, values := newIDMapTestValueArena(t, 2)
+	defer arena.Free()
+	a, _ := idMapStringKey("A")
+	b, _ := idMapStringKey("different-length")
+	b.hash = a.hash
+	if err := m.put(a, values[0], false, nil); err != nil {
+		t.Fatal(err)
+	}
+	s := m.state.Load()
+	bucket := idMapBucket(s, a.hash&(s.size-1))
+	reuse := bucket.reuse.Load()
+	meta := bucket.Metadata.Load()
+	slot := idMapFirst(idMapFingerprintMask(meta, idMapFingerprint(a.hash)))
+	if _, match, retry := bucket.readSlot(slot, reuse, a); !match || retry {
+		t.Fatal("expected initial match")
+	}
+	if !m.delete(a) {
+		t.Fatal("delete failed")
+	}
+	if err := m.put(b, values[1], false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if bucket.Metadata.Load() != meta {
+		t.Fatal("fixture did not recreate identical metadata")
+	}
+	if _, match, retry := bucket.readSlot(slot, reuse, a); match || !retry {
+		t.Fatal("stale read must retry")
+	}
+	if bucket.reserveMatch(meta, 1<<(idMapReservedShift+uint64(slot)), reuse) {
+		t.Fatal("stale writer reserved replacement")
+	}
+	if bucket.Metadata.Load() != meta {
+		t.Fatal("failed reservation left metadata changed")
+	}
+	if v, ok := m.get(b); !ok || v != values[1] {
+		t.Fatal("replacement lost")
+	}
+	if _, ok := m.get(a); ok {
+		t.Fatal("deleted key found")
+	}
+}
+
+func TestIDMapConcurrentSlotReuse(t *testing.T) {
+	const rounds = 20000
+	m, err := NewIDMap(IDMapConfig{Capacity: 8, KeyBytes: rounds * 32})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Free()
+	arena, values := newIDMapTestValueArena(t, 2)
+	defer arena.Free()
+	a, _ := idMapStringKey("")
+	b, _ := idMapStringKey("replacement")
+	b.hash = a.hash
+	keys := [2]idMapKey{a, b}
+	start := make(chan struct{})
+	var readers sync.WaitGroup
+	done := make(chan struct{})
+	for range 4 {
+		readers.Go(func() {
+			<-start
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				for i, k := range keys {
+					if got, found := m.get(k); found && got != values[i] {
+						t.Errorf("key %d returned another slot occupant's value", i)
+						return
+					}
+				}
+			}
+		})
+	}
+	close(start)
+	defer readers.Wait()
+	defer close(done)
+	for i := range rounds {
+		k := keys[i%2]
+		if err := m.put(k, values[i%2], false, nil); err != nil {
+			t.Fatal(err)
+		}
+		if !m.delete(k) {
+			t.Fatal("delete failed")
+		}
+	}
+}
+
+func TestIDMapReuseZeroHeapAllocations(t *testing.T) {
+	m, err := NewIDMap(IDMapConfig{Capacity: 8, KeyBytes: 1 << 16})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Free()
+	arena, values := newIDMapTestValueArena(t, 2)
+	defer arena.Free()
+	key := []byte("slot")
+	if n := testing.AllocsPerRun(1000, func() {
+		if _, ok, err := m.PutBytesIfAbsent(key, values[0]); err != nil || !ok {
+			panic("insert")
+		}
+		if got, ok, err := m.PutStringIfAbsent("slot", values[1]); err != nil || ok || got != values[0] {
+			panic("put if absent")
+		}
+		if err := m.PutBytes(key, values[1]); err != nil {
+			panic(err)
+		}
+		if got, ok := m.GetBytes(key); !ok || got != values[1] {
+			panic("lookup")
+		}
+		if !m.DeleteBytes(key) {
+			panic("delete")
+		}
+	}); n != 0 {
+		t.Fatalf("got %v allocations per reuse", n)
+	}
+}
+
+func TestIDMapKeyComparisonBoundaries(t *testing.T) {
+	arena, err := NewArena(4096, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer arena.Free()
+	ptr, err := arena.Alloc(130)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := unsafe.Slice((*byte)(ptr), 130)
+	for n := 0; n <= 129; n++ {
+		b := make([]byte, n+2)
+		for i := 0; i < n; i++ {
+			a[i+1] = byte(i)
+			b[i+2] = byte(i)
+		}
+		key, err := idMapBytesKey(b[2:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		equal := func() bool {
+			return idMapKeysEqual(uintptr(unsafe.Pointer(unsafe.SliceData(a[1:]))), uint32(n), key)
+		}
+		if !equal() {
+			t.Fatalf("equal keys rejected at length %d", n)
+		}
+		for i := 2; i < len(b); i++ {
+			b[i] ^= 1
+			if equal() {
+				t.Fatalf("missed difference at offset %d for length %d", i-2, n)
+			}
+			b[i] ^= 1
+		}
+
+	}
+}
