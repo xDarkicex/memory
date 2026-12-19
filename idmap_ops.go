@@ -7,6 +7,38 @@ import (
 
 var errIDMapRetry = errors.New("id map retry")
 
+// Read reuse before Metadata. Only occupied slots are candidates, and
+// reusing one requires clearing occupancy, then incrementing reuse before
+// changing any fields. Validate before dereferencing the key: a pointer
+// paired with another key's length could read beyond the original bytes.
+// Key bytes stay immutable until Free. Updates of the same key change
+// only the atomic value and do not need a new generation.
+func (b *IDBucket) readSlot(slot uint32, reuse uint64, key idMapKey) (value uintptr, match, retry bool) {
+	if b.Hashes[slot].Load() != key.hash {
+		return 0, false, false
+	}
+	ptr := b.KeyPtrs[slot].Load()
+	length := b.KeyLens[slot].Load()
+	value = b.Vals[slot].Load()
+	if b.reuse.Load() != reuse {
+		return 0, false, true
+	}
+	return value, idMapKeysEqual(ptr, length, key), false
+}
+
+// A successful reservation CAS alone does not rule out deletion and
+// replacement between the key comparison and the CAS.
+func (b *IDBucket) reserveMatch(meta, bit, reuse uint64) bool {
+	if !b.Metadata.CompareAndSwap(meta, meta|bit) {
+		return false
+	}
+	if b.reuse.Load() != reuse {
+		idMapClearReservation(b, bit)
+		return false
+	}
+	return true
+}
+
 type idMapPutResult struct {
 	value    unsafe.Pointer
 	inserted bool
@@ -61,6 +93,7 @@ func (m *IDMap) putInnerReserved(s *idMapState, key idMapKey, value unsafe.Point
 
 	for probe := uint64(0); probe < s.size; probe++ {
 		bucket := idMapBucket(s, (start+probe)&(s.size-1))
+		reuse := bucket.reuse.Load()
 		meta := bucket.Metadata.Load()
 		if meta&(idMapMigratingBit|idMapMigratedBit) != 0 {
 			return nil, false, ErrNeedsResize
@@ -72,13 +105,16 @@ func (m *IDMap) putInnerReserved(s *idMapState, key idMapKey, value unsafe.Point
 		matches := idMapFingerprintMask(meta, fingerprint)
 		for matches != 0 {
 			slot := idMapFirst(matches)
-			if bucket.Hashes[slot].Load() == key.hash && idMapKeysEqual(bucket.KeyPtrs[slot].Load(), bucket.KeyLens[slot].Load(), key) {
-				existing := unsafe.Pointer(bucket.Vals[slot].Load())
+			existing, match, retry := bucket.readSlot(slot, reuse, key)
+			if retry {
+				return nil, false, errIDMapRetry
+			}
+			if match {
 				if onlyAbsent {
-					return existing, false, nil
+					return unsafe.Pointer(existing), false, nil
 				}
 				reserveBit := uint64(1) << (idMapReservedShift + uint64(slot))
-				if !bucket.Metadata.CompareAndSwap(meta, meta|reserveBit) {
+				if !bucket.reserveMatch(meta, reserveBit, reuse) {
 					return nil, false, errIDMapRetry
 				}
 				bucket.Vals[slot].Store(uintptr(value))
@@ -93,10 +129,9 @@ func (m *IDMap) putInnerReserved(s *idMapState, key idMapKey, value unsafe.Point
 						break
 					}
 				}
-				if bucket.Hashes[slot].Load() == key.hash {
-					return value, false, nil
-				}
-				return nil, false, errIDMapRetry
+				// Once published, a subsequent delete/reuse must not cause
+				// this put to run again and resurrect the old key.
+				return value, false, nil
 			}
 			matches &= matches - 1
 		}
@@ -169,6 +204,9 @@ func (m *IDMap) reserveAndPublish(bucket *IDBucket, slot uint32, tomb bool, key 
 		copy(unsafe.Slice((*byte)(storedKey), int(key.len)), unsafe.Slice((*byte)(key.ptr), int(key.len)))
 	}
 
+	if tomb {
+		bucket.reuse.Add(1)
+	}
 	bucket.Hashes[slot].Store(key.hash)
 	bucket.KeyPtrs[slot].Store(uintptr(storedKey))
 	bucket.KeyLens[slot].Store(key.len)
@@ -223,12 +261,18 @@ func (m *IDMap) getInner(s *idMapState, key idMapKey) (unsafe.Pointer, bool) {
 	start := key.hash & (s.size - 1)
 	for probe := uint64(0); probe < s.size; probe++ {
 		bucket := idMapBucket(s, (start+probe)&(s.size-1))
+	retryBucket:
+		reuse := bucket.reuse.Load()
 		meta := bucket.Metadata.Load()
 		matches := idMapFingerprintMask(meta, fingerprint)
 		for matches != 0 {
 			slot := idMapFirst(matches)
-			if bucket.Hashes[slot].Load() == key.hash && idMapKeysEqual(bucket.KeyPtrs[slot].Load(), bucket.KeyLens[slot].Load(), key) {
-				return unsafe.Pointer(bucket.Vals[slot].Load()), true
+			value, match, retry := bucket.readSlot(slot, reuse, key)
+			if retry {
+				goto retryBucket
+			}
+			if match {
+				return unsafe.Pointer(value), true
 			}
 			matches &= matches - 1
 		}
@@ -271,6 +315,7 @@ func (m *IDMap) deleteInnerReserved(s *idMapState, key idMapKey, fingerprint, st
 	for probe := uint64(0); probe < s.size; probe++ {
 		bucket := idMapBucket(s, (start+probe)&(s.size-1))
 		for {
+			reuse := bucket.reuse.Load()
 			meta := bucket.Metadata.Load()
 			if meta&(idMapMigratingBit|idMapMigratedBit) != 0 || (meta>>idMapReservedShift)&idMapSlotMask != 0 {
 				return false, true
@@ -279,12 +324,16 @@ func (m *IDMap) deleteInnerReserved(s *idMapState, key idMapKey, fingerprint, st
 			var matched bool
 			for matches != 0 {
 				slot := idMapFirst(matches)
-				if bucket.Hashes[slot].Load() == key.hash && idMapKeysEqual(bucket.KeyPtrs[slot].Load(), bucket.KeyLens[slot].Load(), key) {
+				_, match, retry := bucket.readSlot(slot, reuse, key)
+				if retry {
+					return false, true
+				}
+				if match {
 					matched = true
 					occupiedBit := uint64(1) << (idMapOccupiedShift + uint64(slot))
 					reserveBit := uint64(1) << (idMapReservedShift + uint64(slot))
 					tombBit := uint64(1) << (idMapTombShift + uint64(slot))
-					if !bucket.Metadata.CompareAndSwap(meta, meta|reserveBit) {
+					if !bucket.reserveMatch(meta, reserveBit, reuse) {
 						break
 					}
 					reserved := meta | reserveBit

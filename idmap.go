@@ -46,7 +46,9 @@ type IDBucket struct {
 	KeyPtrs  [4]atomic.Uintptr
 	Vals     [4]atomic.Uintptr
 	KeyLens  [4]atomic.Uint32
-	_        [8]byte
+	// Incremented before overwriting a tombstone. Metadata alone can
+	// repeat when a replacement key has the same fingerprint.
+	reuse atomic.Uint64
 }
 
 type idMapState struct {
